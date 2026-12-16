@@ -1,0 +1,24 @@
+root: /srv/2dph
+port: 8630
+host: 127.0.0.1
+workers: 4
+buffer_pool: 1073741824
+search:
+  url: https://search.example.com
+reasoner:
+  baseurl: http://cfg.test:11435/v1
+incubator:
+  imports:
+    - label: examplecorp
+      source: /srv/mail/archive/examplecorp
+      user: examplecorp@example.com
+    - label: defacto-local-eslider
+      source: /srv/mail/archive/defacto/Local_Folders
+      user: owner@example.com
+      owner: owner@example.com
+      owner_strict: true
+      skip_from:
+        - gewinnspiel@example.org
+      skip_state:
+        - /srv/2dph/var/state/incubator-examplecorp.json
+        - /srv/2dph/var/state/incubator-defacto-local-exampleuser.json
