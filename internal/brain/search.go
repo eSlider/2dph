@@ -145,7 +145,20 @@ func searchHitsEmb(query string, emb []float64, f rank.Filter, limit int, sortDa
 			fmt.Fprintf(os.Stderr, "vec: %v\n", err)
 		}
 	}
+	fts, vec = rank.GateFacts(query, fts, vec, relevanceGate())
 	return rank.RankAndFilterSort(fts, vec, f.Root, f.Repo, f.AsOf, limit, sortDate, sortDesc), nil
+}
+
+// relevanceGate maps the typed config onto the cgo-free rank gate.
+func relevanceGate() rank.RelevanceOptions {
+	c := brainCfg().Relevance
+	return rank.RelevanceOptions{
+		Enabled:         c.Enabled,
+		MinScore:        c.MinScore,
+		MinLexicalScore: c.MinLexicalScore,
+		MinCoverage:     c.MinCoverage,
+		TopFactor:       c.TopFactor,
+	}
 }
 
 // escalatedFTS fetches FTS candidates with the root/repo pre-filter pushed into

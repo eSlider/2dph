@@ -87,6 +87,12 @@ type Config struct {
 	// linear scan.
 	Vector VectorConfig `mapstructure:"vector"`
 
+	// Relevance is the deterministic facts relevance gate (issue #354):
+	// filter-aware facts retrieval returns the nearest confirmed facts for
+	// any query, so facts hits must pass a score/lexical/margin gate before
+	// they can be returned (info search is unaffected).
+	Relevance RelevanceConfig `mapstructure:"relevance"`
+
 	// Gator configures the gator kind=mail canon importer (D-1.3 #260):
 	// read-only hive root of parquet/mail (gator var/gator/parquet/mail on
 	// the shared data host). Machine-local path → config.local.yml,
@@ -119,6 +125,19 @@ type GatorConfig struct {
 // VectorConfig configures the vector search layer (issue #204).
 type VectorConfig struct {
 	ANN ANNConfig `mapstructure:"ann"`
+}
+
+// RelevanceConfig configures the facts relevance gate (issue #354). A facts
+// hit is kept when its cosine score reaches MinScore, or when it has lexical
+// support in its text/provenance with coverage >= MinCoverage, score >=
+// MinLexicalScore and score >= TopFactor * best-fact-score. FTS facts hits
+// are lexical only and require coverage >= MinCoverage.
+type RelevanceConfig struct {
+	Enabled         bool    `mapstructure:"enabled"`
+	MinScore        float64 `mapstructure:"min_score"`
+	MinLexicalScore float64 `mapstructure:"min_lexical_score"`
+	MinCoverage     float64 `mapstructure:"min_coverage"`
+	TopFactor       float64 `mapstructure:"top_factor"`
 }
 
 // ANNConfig is the IVF index (internal/brain/ann). Empty paths default to
@@ -248,6 +267,13 @@ func Defaults() Config {
 		// index is missing or corrupt. The wave's ann-build step maintains it.
 		Vector: VectorConfig{
 			ANN: ANNConfig{Enabled: true},
+		},
+		Relevance: RelevanceConfig{
+			Enabled:         true,
+			MinScore:        0.45,
+			MinLexicalScore: 0.12,
+			MinCoverage:     0.30,
+			TopFactor:       0.75,
 		},
 		Incubator: IncubatorConfig{
 			Container: "mailserver",

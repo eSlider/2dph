@@ -171,6 +171,47 @@ Terms shared with the write contract (contract.md):
 - The `web` block is kept separate from the graph hits: "ours" vs "not ours".
   `throttled`/`skipped`/`refused` — not proof of absence.
 
+### Relevance gate for `root=facts` (#354)
+
+Filter-aware facts retrieval selects candidates for the requested root *before*
+the top-k cut, so without a gate any query would return the nearest confirmed
+facts (e.g. `What is the capital of France?` → `Einfache Zinsen` at cosine
+`0.13`), which clients can misread as verified evidence. Every facts hit from
+`/search` (filtered or unfiltered), `resolve` claims and the CLI/MCP surfaces
+passes the same deterministic gate:
+
+- **Query terms** — lowercased letter/digit tokens excluding EN/DE/RU function
+  words; the hit is searched in `text` plus provenance (`source`, `loc`,
+  `external_id`). Coverage = matched terms / all meaningful query terms.
+- **FTS facts hits** (lexical) are kept only when coverage ≥ `min_coverage`
+  (default `0.30`). Single-term exact queries (`onlyoffice`, `Einfache Zinsen`)
+  pass; a weak single common word in a longer question does not.
+- **Vector facts hits** are kept when:
+  1. cosine ≥ `min_score` (default `0.45`) — strong semantic match, or
+  2. lexical coverage ≥ `min_coverage`, cosine ≥ `min_lexical_score` (default
+     `0.12`), and cosine ≥ `top_factor` × best facts cosine (default `0.75`).
+  The margin rule drops a second-rank neighbour when the top fact is not
+  relevant (`What is e2b-tiler?`).
+- If the query has no meaningful terms (only stopwords/punctuation), facts are
+  not returned.
+- **`root=info` hits are not gated**; the existing info/FTS/vector behavior and
+  the 1.1 contract shape are unchanged.
+
+Config (`etc/brain/config.yml`, `relevance.*`, defaults on):
+
+```yaml
+relevance:
+  enabled: true
+  min_score: 0.45
+  min_lexical_score: 0.12
+  min_coverage: 0.30
+  top_factor: 0.75
+```
+
+Exact fact queries (`Einfache Zinsen`, `onlyoffice`, the cross-lingual formula
+question) still return `confirmed` hits; unrelated questions return no facts
+(so RAG falls back to info / `(not confirmed)` rather than `verified`).
+
 ## Provenance 1.1: fields and deterministic `status`
 
 Provenance is built **only from existing DB data**, with no invented fields:

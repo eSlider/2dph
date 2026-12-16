@@ -344,6 +344,13 @@ func TestDefaults(t *testing.T) {
 	if !d.Vector.ANN.Enabled {
 		t.Fatal("vector.ann.enabled must default to true (#206)")
 	}
+	// Facts relevance gate is on by default (#354): unrelated facts must not
+	// be returned as verified evidence.
+	if !d.Relevance.Enabled || d.Relevance.MinScore <= 0 ||
+		d.Relevance.MinLexicalScore <= 0 || d.Relevance.MinCoverage <= 0 ||
+		d.Relevance.TopFactor <= 0 || d.Relevance.TopFactor > 1 {
+		t.Fatalf("unexpected relevance defaults: %+v", d.Relevance)
+	}
 }
 
 // TestLoad_VectorANNEnv maps the vector.ann env names (underscore-split into
