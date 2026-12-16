@@ -241,7 +241,7 @@ func (HTTP) Resolve(_ context.Context, body []byte) ([]byte, error) {
 
 func resolveClaim(claim, root, asOf string, includeEvidence bool) (contract.ResolveClaim, error) {
 	out := contract.ResolveClaim{Claim: claim, Status: contract.StatusMissing}
-	hits, err := queryFTS(claim, 10)
+	hits, err := queryFTS(claim, 10, rank.Filter{Root: root})
 	if err != nil {
 		return out, nil // unparsable/unmatched claim → explicit missing, not 500
 	}

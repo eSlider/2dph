@@ -11,10 +11,11 @@ import (
 	"sync"
 
 	"github.com/eSlider/2dph/internal/brain/ann"
+	"github.com/eSlider/2dph/internal/brain/rank"
 	"github.com/eSlider/2dph/internal/config"
 )
 
-// ANN integration (issue #204): an incremental HNSW index outside liblbug
+// ANN integration (issue #204): an incremental IVF index outside liblbug
 // (whose own HNSW SIGSEGVs on grown graphs, #192). The index lives at
 // var/state/vector.ann (+ .wal), is built/upserted by bin/brain/ann.go and
 // read here for the query vector path. Missing/corrupt/disabled index falls
@@ -43,12 +44,14 @@ var (
 )
 
 type annInfo struct {
-	Loaded  bool   `json:"loaded"` // true when a non-empty index is serving (Len > 0)
-	Len     int    `json:"len"`
-	Path    string `json:"path"`
-	Params  string `json:"params,omitempty"`
-	Skipped int    `json:"skipped,omitempty"`
-	Err     string `json:"error,omitempty"`
+	Loaded     bool    `json:"loaded"` // true when a non-empty index is serving (Len > 0)
+	Len        int     `json:"len"`
+	Tombstones int     `json:"tombstones,omitempty"`
+	TombRatio  float64 `json:"tombstone_ratio,omitempty"`
+	Path       string  `json:"path"`
+	Params     string  `json:"params,omitempty"`
+	Skipped    int     `json:"skipped,omitempty"`
+	Err        string  `json:"error,omitempty"`
 }
 
 func setAnnMode(m annMode) {
@@ -104,8 +107,18 @@ func annIndex() (*ann.Index, error) {
 	annStats.Loaded = idx.Len() > 0
 	annStats.Len = idx.Len()
 	annStats.Skipped = idx.Skipped()
+	annStats.Tombstones = idx.Tombstones()
+	ratio := idx.TombstoneRatio()
+	annStats.TombRatio = ratio
 	annStats.Params = fmt.Sprintf("dim=%d nlist=%d nprobe=%d", p.Dim, p.NList, p.NProbe)
-	log.Printf("brain/ann: index %s loaded (%d vectors, %s)", path, idx.Len(), annStats.Params)
+	log.Printf("brain/ann: index %s loaded (%d live, %d tombstoned (%.1f%%), %s)",
+		path, idx.Len(), idx.Tombstones(), ratio*100, annStats.Params)
+	if ratio > 0.10 {
+		// Dead rows never rank, but they shrink the top-k budget. serve must
+		// not rebuild (single-writer, #204) — the wave's ann-build does
+		// (annEnsurePlan rebuilds above the same 10% threshold, #4).
+		log.Printf("brain/ann: %.1f%% of the index is tombstoned — the wave's ann-build will rebuild it", ratio*100)
+	}
 	return idx, nil
 }
 
@@ -126,14 +139,25 @@ func WarmANN() {
 }
 
 // annQueryVector ranks the top-k vector hits through the ANN index and loads
-// their metadata from the graph. Returns (nil, nil) when the index is
-// unavailable or the query vector is degenerate — the caller falls back.
-func annQueryVector(emb []float64, limit int) ([]Hit, error) {
+// their metadata from the graph. The eligibility filter is applied inside the
+// index scan (SearchFiltered), so ineligible rows never take a slot of the
+// candidate window (issue #3: with facts at 0.09% of the corpus, filtering
+// limit*3 candidates afterwards dropped them ~99% of the time). Returns
+// (nil, nil) when the index is unavailable or the query vector is degenerate —
+// the caller falls back.
+func annQueryVector(emb []float64, limit int, f rank.Filter) ([]Hit, error) {
 	idx, err := annIndex()
 	if err != nil || idx == nil || idx.Len() == 0 {
 		return nil, nil
 	}
-	res := idx.Search64(emb, limit)
+	var res []ann.Result
+	if f.Empty() {
+		res = idx.Search64(emb, limit)
+	} else {
+		res = idx.SearchFiltered(emb, limit, func(r ann.Row) bool {
+			return f.Eligible(r.Root, r.Source, r.ValidFrom, r.ValidTo)
+		})
+	}
 	if len(res) == 0 {
 		return nil, nil
 	}
@@ -142,6 +166,11 @@ func annQueryVector(emb []float64, limit int) ([]Hit, error) {
 		h, err := leafHitByID(r.ID, float64(r.Score))
 		if err != nil {
 			// Leaf deleted between build and search: skip, not fatal.
+			continue
+		}
+		if !f.Eligible(h.Root, h.Source, h.ValidFrom, h.ValidTo) {
+			// The graph is the source of truth: a row whose metadata changed
+			// since the last index build must not leak through a filter.
 			continue
 		}
 		out = append(out, h)
@@ -225,8 +254,9 @@ func annStatsJSON() annInfo {
 	defer annMu.RUnlock()
 	out := annStats
 	if annIdx != nil {
-		out.Len = annIdx.Len()
-		out.Skipped = annIdx.Skipped()
+		st := annIdx.Stats()
+		out.Len, out.Skipped = st.Live, st.Skipped
+		out.Tombstones, out.TombRatio = st.Tombstones, st.Ratio
 	}
 	return out
 }

@@ -3,6 +3,7 @@ package ann
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,9 +16,21 @@ import (
 )
 
 // Row is one leaf vector to index, keyed by the brain leaf id (string).
+//
+// Since issue #3 a row also carries the leaf metadata that search filters on
+// (root, source, D24 validity interval) so retrieval can skip ineligible rows
+// before the top-k cut. A rare root (facts = 0.09% of the live corpus) would
+// otherwise never survive a limit*3 candidate window. The fields are optional
+// for backward compatibility with WAL lines written before v2: empty Root
+// matches no root filter, and empty intervals mean "legacy leaf, always
+// active", exactly like rank.Filter.
 type Row struct {
-	ID  string
-	Vec []float32
+	ID        string
+	Vec       []float32
+	Root      string
+	Source    string
+	ValidFrom string
+	ValidTo   string
 }
 
 // Result is one nearest-neighbor hit with a cosine similarity in [0,1]
@@ -79,23 +92,32 @@ func zeroNorm(v []float32) bool {
 // of upserts since the snapshot. Load replays the WAL; Upsert appends to it
 // and mutates the lists; Save writes a fresh snapshot and resets the WAL.
 //
+// Deleted leafs are tombstoned (Delete): the id leaves idCell immediately and
+// Search never ranks it, but the vector row stays in its cell until the next
+// Save compacts it away. Without that, a deleted leaf keeps burning top-k
+// slots while the caller's leafHitByID silently drops it — recall decays with
+// no metric (#4). Tombstones also reach the WAL, so a restart keeps them.
+//
 // The index lives entirely outside liblbug (#204): building and searching it
 // never touches kb.lbug, so a liblbug crash cannot take the index down.
 // Search is exact-cosine within the NProbe probed cells — the k-means cells
 // only restrict the candidate set, never re-rank it.
 //
-// Searches are safe for concurrent readers; Upsert/Build/Save take the write
-// lock (single-writer, same rule as the brain DB).
+// Searches are safe for concurrent readers; Upsert/Build/Delete/Save take the
+// write lock (single-writer, same rule as the brain DB).
 type Index struct {
 	params Params
 
 	centroids [][]float32 // NList x Dim, L2-normalized k-means means
 	lists     [][]Row     // vectors per cell
 	idCell    map[string]int
+	// tombstones maps a deleted id to the cell its (still stored) row lives
+	// in. Search skips these ids; Save drops the rows and clears the map.
+	tombstones map[string]int
 
-	path  string
-	wal   string
-	mu    sync.RWMutex
+	path string
+	wal  string
+	mu   sync.RWMutex
 
 	walFile *os.File
 	dirty   int // WAL entries since the last snapshot
@@ -146,6 +168,7 @@ func (ix *Index) Build(rows []Row) error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.centroids, ix.lists, ix.idCell = nil, nil, map[string]int{}
+	ix.tombstones = nil
 	ix.skipped = 0
 
 	eligible := make([]Row, 0, len(rows))
@@ -269,25 +292,14 @@ func (ix *Index) upsertLocked(rows []Row) error {
 		}
 		enc = newWALEncoder(ix.walFile)
 	}
-	added := 0
 	for _, r := range rows {
 		if !ix.rowEligible(r) {
 			ix.skipped++
 			continue
 		}
-		if _, exists := ix.idCell[r.ID]; exists {
-			continue // idempotent: already indexed
+		if !ix.insertLocked(r) {
+			continue // idempotent: already live
 		}
-		if len(ix.centroids) == 0 {
-			// Index built empty (no eligible rows): bootstrap a single cell.
-			ix.centroids = [][]float32{r.Vec}
-			ix.lists = make([][]Row, 1)
-		}
-		c := nearestCell(r.Vec, ix.centroids)
-		ix.lists[c] = append(ix.lists[c], r)
-		ix.idCell[r.ID] = c
-		ix.dirty++
-		added++
 		if enc != nil {
 			if err := enc.Append(r); err != nil {
 				return err
@@ -297,12 +309,87 @@ func (ix *Index) upsertLocked(rows []Row) error {
 	return nil
 }
 
+// insertLocked adds r unless its id is already live. A tombstoned id is
+// revived in place: the id is the content hash (text|source|external_id|kind),
+// so the stored vector equals the new one and the row can stay where it is.
+func (ix *Index) insertLocked(r Row) bool {
+	if c, dead := ix.tombstones[r.ID]; dead {
+		delete(ix.tombstones, r.ID)
+		ix.idCell[r.ID] = c
+		ix.dirty++
+		return true
+	}
+	if _, live := ix.idCell[r.ID]; live {
+		return false
+	}
+	if len(ix.centroids) == 0 {
+		// Index built empty (no eligible rows): bootstrap a single cell.
+		ix.centroids = [][]float32{r.Vec}
+		ix.lists = make([][]Row, 1)
+	}
+	c := nearestCell(r.Vec, ix.centroids)
+	ix.lists[c] = append(ix.lists[c], r)
+	ix.idCell[r.ID] = c
+	ix.dirty++
+	return true
+}
+
+// Delete tombstones ids: they leave Len and Search immediately, but their
+// vector rows stay in the cells until the next Save compacts them away.
+// Unknown or already-dead ids are ignored, so a reconcile pass can hand over
+// every obsolete id without bookkeeping. The deletes are appended to the WAL
+// so a restart between Delete and Save keeps them dead. Returns how many ids
+// actually changed state.
+func (ix *Index) Delete(ids ...string) (int, error) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var enc *WALEncoder
+	if ix.path != "" {
+		if err := ix.ensureWAL(); err != nil {
+			return 0, err
+		}
+		enc = newWALEncoder(ix.walFile)
+	}
+	n := 0
+	for _, id := range ids {
+		if !ix.applyDelLocked(id) {
+			continue
+		}
+		n++
+		if enc != nil {
+			if err := enc.AppendDel(id); err != nil {
+				return n, err
+			}
+		}
+	}
+	return n, nil
+}
+
+// applyDelLocked tombstones one live id (no WAL write); reports whether the
+// id was live.
+func (ix *Index) applyDelLocked(id string) bool {
+	c, live := ix.idCell[id]
+	if !live {
+		return false
+	}
+	delete(ix.idCell, id)
+	if ix.tombstones == nil {
+		ix.tombstones = map[string]int{}
+	}
+	ix.tombstones[id] = c
+	ix.dirty++
+	return true
+}
+
 // Search returns the k nearest cosine neighbors (descending similarity)
 // among the vectors of the NProbe cells whose centroids are closest to the
 // query. A zero query vector or an empty index yields no hits (the caller
 // falls back to a linear scan / FTS-only ranking).
 func (ix *Index) Search(vec []float32, k int) []Result {
-	return ix.search(float64Vec(vec), k)
+	return ix.search(float64Vec(vec), k, nil)
 }
 
 // Search64 is Search for the float64 query vector the embedding daemon
@@ -312,10 +399,24 @@ func (ix *Index) Search(vec []float32, k int) []Result {
 // the true neighbors (probe #204: float32 query rounding reordered dense
 // top-30 and broke recall@5 vs baseline).
 func (ix *Index) Search64(q []float64, k int) []Result {
-	return ix.search(q, k)
+	return ix.search(q, k, nil)
 }
 
-func (ix *Index) search(q []float64, k int) []Result {
+// SearchFiltered is Search64 restricted to the rows pred accepts (nil pred =
+// every row). The filter is applied *inside* the cell scan, so ineligible rows
+// never consume a top-k slot (issue #3).
+//
+// Eligibility is sparse by nature (facts are 0.09% of the corpus), so when the
+// configured NProbe cells do not yield k eligible rows the probe set doubles
+// until it does or the whole index has been scanned. Filtered retrieval is
+// therefore an exact filtered pass in the worst case instead of a silently
+// empty answer — and with a rare filter that worst case is the normal case.
+// pred receives a copy of the row and must not retain it.
+func (ix *Index) SearchFiltered(q []float64, k int, pred func(Row) bool) []Result {
+	return ix.search(q, k, pred)
+}
+
+func (ix *Index) search(q []float64, k int, pred func(Row) bool) []Result {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	if k <= 0 || len(ix.centroids) == 0 || zeroNorm64(q) {
@@ -331,19 +432,41 @@ func (ix *Index) search(q []float64, k int) []Result {
 		cells[i] = cs{idx: i, sim: cosine64(q, c)}
 	}
 	sort.Slice(cells, func(i, j int) bool { return cells[i].sim > cells[j].sim })
-	nprobe := ix.params.NProbe
-	if nprobe > len(cells) {
-		nprobe = len(cells)
-	}
 	// Collect candidates from the probed cells and rank by exact cosine.
 	type cand struct {
 		r   Row
 		sim float64
 	}
 	var out []cand
-	for p := 0; p < nprobe; p++ {
-		for _, r := range ix.lists[cells[p].idx] {
-			out = append(out, cand{r: r, sim: cosine64(q, r.Vec)})
+	probe := ix.params.NProbe
+	if probe > len(cells) {
+		probe = len(cells)
+	}
+	if probe < 1 {
+		probe = 1
+	}
+	scanned := 0
+	for {
+		for ; scanned < probe; scanned++ {
+			for _, r := range ix.lists[cells[scanned].idx] {
+				if _, dead := ix.tombstones[r.ID]; dead {
+					continue // deleted leaf: must not occupy a top-k slot (#4)
+				}
+				if pred != nil && !pred(r) {
+					continue
+				}
+				out = append(out, cand{r: r, sim: cosine64(q, r.Vec)})
+			}
+		}
+		// Unfiltered search keeps the fixed NProbe budget (#204 recall gate);
+		// a filter widens the probe set until it has k eligible rows or the
+		// whole index is covered.
+		if pred == nil || len(out) >= k || probe >= len(cells) {
+			break
+		}
+		probe *= 2
+		if probe > len(cells) {
+			probe = len(cells)
 		}
 	}
 	// Deterministic ranking: descending similarity, ties broken by id —
@@ -365,7 +488,8 @@ func (ix *Index) search(q []float64, k int) []Result {
 	return res
 }
 
-// Lookup reports whether id is already indexed (used for idempotent upsert).
+// Lookup reports whether id is live in the index (used for idempotent
+// upsert; tombstoned ids report false — they are no longer searchable).
 func (ix *Index) Lookup(id string) bool {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -373,14 +497,73 @@ func (ix *Index) Lookup(id string) bool {
 	return ok
 }
 
-// Len is the number of indexed vectors.
+// Len is the number of live indexed vectors (tombstoned ids excluded).
 func (ix *Index) Len() int {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	return len(ix.idCell)
 }
 
-// Dirty is the number of WAL entries since the last snapshot.
+// IDs returns the live ids. The reconcile pass in ensure diffs them against
+// the DB leaf set to tombstone ids whose leaf no longer exists (#4).
+func (ix *Index) IDs() []string {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	out := make([]string, 0, len(ix.idCell))
+	for id := range ix.idCell {
+		out = append(out, id)
+	}
+	return out
+}
+
+// Tombstones is the number of deleted ids whose rows are still stored
+// (dropped by the next Save compaction).
+func (ix *Index) Tombstones() int {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return len(ix.tombstones)
+}
+
+// Stats is a point-in-time index report. Ratio is the tombstone fraction of
+// all stored rows — the silent-recall-loss metric of #4: dead rows still
+// compete for top-k slots until a compaction, and ensure rebuilds the index
+// once it crosses the 10% threshold.
+type Stats struct {
+	Live       int     `json:"live"`
+	Tombstones int     `json:"tombstones"`
+	Ratio      float64 `json:"tombstone_ratio"`
+	Dirty      int     `json:"dirty_wal"`
+	Skipped    int     `json:"skipped"`
+	Cells      int     `json:"cells"`
+}
+
+// Stats returns a consistent snapshot of the counters.
+func (ix *Index) Stats() Stats {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	live, tombstones := len(ix.idCell), len(ix.tombstones)
+	return Stats{
+		Live: live, Tombstones: tombstones, Ratio: tombstoneRatio(tombstones, live+tombstones),
+		Dirty: ix.dirty, Skipped: ix.skipped, Cells: len(ix.centroids),
+	}
+}
+
+// TombstoneRatio is the fraction of stored rows that are dead (0 when empty).
+func (ix *Index) TombstoneRatio() float64 {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return tombstoneRatio(len(ix.tombstones), len(ix.idCell)+len(ix.tombstones))
+}
+
+func tombstoneRatio(tombstones, total int) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return float64(tombstones) / float64(total)
+}
+
+// Dirty is the number of WAL entries (upserts + tombstones) since the last
+// snapshot.
 func (ix *Index) Dirty() int {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -395,7 +578,9 @@ func (ix *Index) Skipped() int {
 }
 
 // Save writes the current index as the new snapshot and truncates the WAL
-// (compaction). No-op for in-memory indexes.
+// (compaction). Tombstoned rows are dropped from the snapshot and from the
+// in-memory cells, so a save is also the delete compaction. No-op for
+// in-memory indexes.
 func (ix *Index) Save() error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
@@ -405,6 +590,7 @@ func (ix *Index) Save() error {
 	if err := ix.saveSnapshot(); err != nil {
 		return err
 	}
+	ix.compactLocked()
 	return ix.resetWAL()
 }
 
@@ -419,16 +605,35 @@ func (ix *Index) SaveTo(path string) error {
 	if err := ix.saveSnapshot(); err != nil {
 		return err
 	}
+	ix.compactLocked()
 	return ix.resetWAL()
 }
 
 // snapshot format (little-endian, fixed layout so 320MB loads fast):
 //
-//	magic "2DPHANN1" (8 bytes)
+//	magic "2DPHANN2" (8 bytes)
 //	dim int32, nlist int32, nprobe int32
 //	centroids: nlist * (dim * float32)
-//	cells: nlist * { count int32, count * (idLen int32, id, dim * float32) }
-const snapshotMagic = "2DPHANN1"
+//	cells: nlist * { count int32, count * row }
+//	row:   idLen int32, id, root, source, validFrom, validTo (each len int32 + bytes),
+//	       dim * float32
+//
+// v2 (issue #3) added the four metadata strings per row: filter-aware retrieval
+// (root/repo/as-of) reads them without a graph point lookup. A v1 snapshot
+// ("2DPHANN1") carries no metadata and is refused with ErrStaleFormat — the
+// caller falls back to the linear scan and the wave's ann-build rebuilds it;
+// reading v1 as v2 would mis-place every row boundary and drop all filters.
+const (
+	snapshotMagic   = "2DPHANN2"
+	snapshotMagicV1 = "2DPHANN1"
+	// FormatVersion is the current snapshot format; surfaced by
+	// bin/brain/ann.go stats so a rollout can see whether a rebuild happened.
+	FormatVersion = 2
+)
+
+// ErrStaleFormat means the snapshot was written by an older index version and
+// must be rebuilt: callers fall back to the linear scan until then.
+var ErrStaleFormat = errors.New("ann snapshot: stale format")
 
 func (ix *Index) saveSnapshot() error {
 	if err := os.MkdirAll(filepath.Dir(ix.path), 0o755); err != nil {
@@ -479,15 +684,28 @@ func (ix *Index) writeSnapshot(w io.Writer) error {
 		}
 	}
 	for _, cell := range ix.lists {
-		if err := binary.Write(w, binary.LittleEndian, int32(len(cell))); err != nil {
+		// Live count first: tombstoned rows are not written at all (#4), so
+		// the snapshot never carries dead vectors after a compaction.
+		var live int32
+		for _, r := range cell {
+			if _, dead := ix.tombstones[r.ID]; !dead {
+				live++
+			}
+		}
+		if err := binary.Write(w, binary.LittleEndian, live); err != nil {
 			return err
 		}
 		for _, r := range cell {
-			if err := binary.Write(w, binary.LittleEndian, int32(len(r.ID))); err != nil {
+			if _, dead := ix.tombstones[r.ID]; dead {
+				continue
+			}
+			if err := writeString(w, r.ID); err != nil {
 				return err
 			}
-			if _, err := w.Write([]byte(r.ID)); err != nil {
-				return err
+			for _, s := range []string{r.Root, r.Source, r.ValidFrom, r.ValidTo} {
+				if err := writeString(w, s); err != nil {
+					return err
+				}
 			}
 			for _, v := range r.Vec {
 				if err := binary.Write(w, binary.LittleEndian, v); err != nil {
@@ -497,6 +715,66 @@ func (ix *Index) writeSnapshot(w io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// metaStringMax bounds one metadata string read from a snapshot (root/source
+// names and ISO days are short; anything bigger is a corrupt offset).
+const metaStringMax = 4096
+
+func writeString(w io.Writer, s string) error {
+	if err := binary.Write(w, binary.LittleEndian, int32(len(s))); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, s)
+	return err
+}
+
+func readString(r io.Reader, max int) (string, error) {
+	var n int32
+	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
+		return "", err
+	}
+	if n < 0 || n > int32(max) {
+		return "", fmt.Errorf("ann snapshot: bad string len %d", n)
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// compactLocked drops tombstoned rows from the cells, rebuilds idCell and
+// clears the tombstone set. It runs after the snapshot landed, so a failure
+// mid-save leaves the WAL + tombstones intact for the next attempt. One
+// O(rows) pass without k-means — bounded by the snapshot write it follows.
+func (ix *Index) compactLocked() {
+	if len(ix.tombstones) == 0 {
+		return
+	}
+	for c, cell := range ix.lists {
+		if len(cell) == 0 {
+			continue
+		}
+		kept := cell[:0]
+		for _, r := range cell {
+			if _, dead := ix.tombstones[r.ID]; dead {
+				continue
+			}
+			kept = append(kept, r)
+		}
+		for i := len(kept); i < len(cell); i++ {
+			cell[i] = Row{} // drop the dead rows' vector references
+		}
+		ix.lists[c] = kept
+	}
+	ix.idCell = make(map[string]int, len(ix.idCell))
+	for c, cell := range ix.lists {
+		for _, r := range cell {
+			ix.idCell[r.ID] = c
+		}
+	}
+	ix.tombstones = nil
 }
 
 // loadSnapshot imports the index from path (empty index when absent).
@@ -518,7 +796,11 @@ func (ix *Index) readSnapshot(r io.Reader) error {
 	if _, err := io.ReadFull(r, magic); err != nil {
 		return fmt.Errorf("ann snapshot: %w", err)
 	}
-	if string(magic) != snapshotMagic {
+	switch string(magic) {
+	case snapshotMagic:
+	case snapshotMagicV1:
+		return fmt.Errorf("%w: v1 snapshot carries no filter metadata (current v%d) — rebuild the index", ErrStaleFormat, FormatVersion)
+	default:
 		return fmt.Errorf("ann snapshot: bad magic %q", magic)
 	}
 	var hdr [3]int32
@@ -543,6 +825,7 @@ func (ix *Index) readSnapshot(r io.Reader) error {
 	ix.centroids = centroids
 	ix.lists = make([][]Row, nlist)
 	ix.idCell = make(map[string]int, 1<<20)
+	ix.tombstones = nil // a snapshot is compacted by construction
 	var cnt int32
 	for c := 0; c < nlist; c++ {
 		if err := binary.Read(r, binary.LittleEndian, &cnt); err != nil {
@@ -553,31 +836,34 @@ func (ix *Index) readSnapshot(r io.Reader) error {
 		}
 		cell := make([]Row, 0, cnt)
 		for j := 0; j < int(cnt); j++ {
-			var idLen int32
-			if err := binary.Read(r, binary.LittleEndian, &idLen); err != nil {
+			id, err := readString(r, 1<<16)
+			if err != nil {
 				return err
 			}
-			if idLen < 0 || idLen > 1<<16 {
-				return fmt.Errorf("ann snapshot: bad id len %d", idLen)
-			}
-			id := make([]byte, idLen)
-			if _, err := io.ReadFull(r, id); err != nil {
-				return err
+			var meta [4]string
+			for k := range meta {
+				if meta[k], err = readString(r, metaStringMax); err != nil {
+					return err
+				}
 			}
 			vec := make([]float32, dim)
 			if err := binary.Read(r, binary.LittleEndian, vec); err != nil {
 				return err
 			}
-			cell = append(cell, Row{ID: string(id), Vec: vec})
-			ix.idCell[string(id)] = c
+			cell = append(cell, Row{
+				ID: id, Vec: vec,
+				Root: meta[0], Source: meta[1], ValidFrom: meta[2], ValidTo: meta[3],
+			})
+			ix.idCell[id] = c
 		}
 		ix.lists[c] = cell
 	}
 	return nil
 }
 
-// replayWAL appends every WAL entry to the in-memory index. A torn tail
-// (crash mid-append) is tolerated: entries up to the first bad line stick.
+// replayWAL applies every WAL entry (upsert row or tombstone) to the
+// in-memory index. A torn tail (crash mid-append) is tolerated: entries up to
+// the first bad line stick.
 func (ix *Index) replayWAL() error {
 	f, err := os.Open(ix.wal)
 	if err != nil {
@@ -589,25 +875,19 @@ func (ix *Index) replayWAL() error {
 	defer f.Close()
 	dec := newWALDecoder(f)
 	for {
-		row, err := dec.Next()
+		rec, err := dec.Next()
 		if err != nil {
 			return nil // EOF or torn tail: keep the valid prefix
 		}
-		if ix.rowEligible(row) {
-			if _, exists := ix.idCell[row.ID]; exists {
-				continue
-			}
-			if len(ix.centroids) == 0 {
-				ix.centroids = [][]float32{row.Vec}
-				ix.lists = make([][]Row, 1)
-			}
-			c := nearestCell(row.Vec, ix.centroids)
-			ix.lists[c] = append(ix.lists[c], row)
-			ix.idCell[row.ID] = c
-			ix.dirty++
-		} else {
-			ix.skipped++
+		if rec.Del {
+			ix.applyDelLocked(rec.ID)
+			continue
 		}
+		if !ix.rowEligible(rec.Row) {
+			ix.skipped++
+			continue
+		}
+		ix.insertLocked(rec.Row)
 	}
 }
 
