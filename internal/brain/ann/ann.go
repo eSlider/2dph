@@ -2,6 +2,7 @@ package ann
 
 import (
 	"bufio"
+	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -432,12 +433,21 @@ func (ix *Index) search(q []float64, k int, pred func(Row) bool) []Result {
 		cells[i] = cs{idx: i, sim: cosine64(q, c)}
 	}
 	sort.Slice(cells, func(i, j int) bool { return cells[i].sim > cells[j].sim })
-	// Collect candidates from the probed cells and rank by exact cosine.
-	type cand struct {
-		r   Row
-		sim float64
+	// Collect candidates from the probed cells and rank by exact cosine. A
+	// bounded top-k heap keeps memory per search O(k) instead of retaining
+	// every scanned row (a filtered facts query scans the whole index).
+	// bestFirst reports whether a ranks ahead of b in the deterministic order:
+	// descending similarity, ties broken by id — identical to the baseline
+	// scan's queryVector tie-break, so the RRF merge keeps the same top-k when
+	// the candidate sets match (#204).
+	bestFirst := func(a, b cand) bool {
+		if a.sim != b.sim {
+			return a.sim > b.sim
+		}
+		return a.r.ID < b.r.ID
 	}
-	var out []cand
+	out := make(candHeap, 0, k)
+	eligible := 0
 	probe := ix.params.NProbe
 	if probe > len(cells) {
 		probe = len(cells)
@@ -455,13 +465,21 @@ func (ix *Index) search(q []float64, k int, pred func(Row) bool) []Result {
 				if pred != nil && !pred(r) {
 					continue
 				}
-				out = append(out, cand{r: r, sim: cosine64(q, r.Vec)})
+				eligible++
+				c := cand{r: r, sim: cosine64(q, r.Vec)}
+				// Root of out is the worst kept candidate (see candHeap).
+				if len(out) < k {
+					heap.Push(&out, c)
+				} else if bestFirst(c, out[0]) {
+					out[0] = c
+					heap.Fix(&out, 0)
+				}
 			}
 		}
 		// Unfiltered search keeps the fixed NProbe budget (#204 recall gate);
 		// a filter widens the probe set until it has k eligible rows or the
 		// whole index is covered.
-		if pred == nil || len(out) >= k || probe >= len(cells) {
+		if pred == nil || eligible >= k || probe >= len(cells) {
 			break
 		}
 		probe *= 2
@@ -469,23 +487,38 @@ func (ix *Index) search(q []float64, k int, pred func(Row) bool) []Result {
 			probe = len(cells)
 		}
 	}
-	// Deterministic ranking: descending similarity, ties broken by id —
-	// identical to the baseline scan's queryVector tie-break, so the RRF
-	// merge yields the same top-k when the candidate sets match (#204).
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].sim != out[j].sim {
-			return out[i].sim > out[j].sim
-		}
-		return out[i].r.ID < out[j].r.ID
-	})
-	if len(out) > k {
-		out = out[:k]
-	}
+	sort.Slice(out, func(i, j int) bool { return bestFirst(out[i], out[j]) })
 	res := make([]Result, len(out))
 	for i, c := range out {
 		res[i] = Result{ID: c.r.ID, Score: float32(c.sim)}
 	}
 	return res
+}
+
+// cand is one scanned row with its exact cosine similarity. candHeap keeps
+// the k best candidates: root is the worst (lowest sim, largest id on ties).
+type cand struct {
+	r   Row
+	sim float64
+}
+
+type candHeap []cand
+
+func (h candHeap) Len() int { return len(h) }
+func (h candHeap) Less(i, j int) bool {
+	if h[i].sim != h[j].sim {
+		return h[i].sim < h[j].sim
+	}
+	return h[i].r.ID > h[j].r.ID
+}
+func (h candHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *candHeap) Push(x any)   { *h = append(*h, x.(cand)) }
+func (h *candHeap) Pop() any {
+	old := *h
+	n := len(old)
+	x := old[n-1]
+	*h = old[:n-1]
+	return x
 }
 
 // Lookup reports whether id is live in the index (used for idempotent
@@ -824,7 +857,9 @@ func (ix *Index) readSnapshot(r io.Reader) error {
 	}
 	ix.centroids = centroids
 	ix.lists = make([][]Row, nlist)
-	ix.idCell = make(map[string]int, 1<<20)
+	// Do not preallocate for a million rows: a small index (a few hundred
+	// rows on a brain host) paid ~60 MB of map buckets for nothing (#355).
+	ix.idCell = make(map[string]int)
 	ix.tombstones = nil // a snapshot is compacted by construction
 	var cnt int32
 	for c := 0; c < nlist; c++ {

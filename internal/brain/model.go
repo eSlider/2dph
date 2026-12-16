@@ -216,20 +216,30 @@ func loadMatrix(path string) ([]float32, int, int, error) {
 		return nil, 0, 0, err
 	}
 
-	buf := make([]byte, size)
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return nil, 0, 0, err
-	}
-
+	// Decode in small chunks instead of buffering the whole matrix: the old
+	// `make([]byte, size)` doubled the load footprint (~488 MB buffer + ~488 MB
+	// matrix = ~976 MB live peak) and pushed the Go heap to ~1.2 GB (#355).
 	mat := make([]float32, vocabSize*dim)
-	for i := 0; i < len(mat); i++ {
-		off := i * 4
-		mat[i] = math.Float32frombits(
-			uint32(buf[off]) |
-				uint32(buf[off+1])<<8 |
-				uint32(buf[off+2])<<16 |
-				uint32(buf[off+3])<<24,
-		)
+	const chunkBytes = 1 << 20 // multiple of 4
+	buf := make([]byte, chunkBytes)
+	for dst := 0; dst < len(mat); {
+		n := (len(mat) - dst) * 4
+		if n > chunkBytes {
+			n = chunkBytes
+		}
+		if _, err := io.ReadFull(f, buf[:n]); err != nil {
+			return nil, 0, 0, err
+		}
+		for i := 0; i < n/4; i++ {
+			off := i * 4
+			mat[dst+i] = math.Float32frombits(
+				uint32(buf[off]) |
+					uint32(buf[off+1])<<8 |
+					uint32(buf[off+2])<<16 |
+					uint32(buf[off+3])<<24,
+			)
+		}
+		dst += n / 4
 	}
 	return mat, vocabSize, dim, nil
 }

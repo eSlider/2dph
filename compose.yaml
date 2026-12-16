@@ -21,6 +21,30 @@ networks:
       config:
         - subnet: 10.23.42.0/24
 
+x-env: &env
+  HOME: /data
+  HF_HOME: /data/var/hf
+  KB_HOST: 0.0.0.0
+  BRAIN_SEARCH_CACHE: /data/var/cache/web-search.sqlite
+  BRAIN_DB_PROFILES: /secret/db-profiles.yml
+  BRAIN_SEARCH_ENV: /secret/search.env
+  KB_ROOT: /data
+  KB_WORKERS: "4"
+  KB_PORT: "8630"
+  # Ladybug buffer pool. The served DB is ~11 MB (#335), so the old 4 GiB
+  # pool only wasted address space/RSS. Rebuild (index profile) keeps its
+  # own larger pool; the serve/incremental pool stays at 512 MiB — ample
+  # for the DB size while still leaving headroom for concurrent searches.
+  KB_BUFFER_POOL: "536870912"
+  # In-process embedding: the daemon on KBSEARCH_PORT is only started by
+  # the entrypoint when the image carries a working brain-search; embedding
+  # in-process avoids a respawn loop against a dead daemon. The model is
+  # loaded once per process into a shared cache (#335) and reused for every
+  # /search — it is no longer reloaded per request.
+  KBSEARCH_NO_DAEMON: "1"
+  # pprof (heap/cpu) on loopback only; the API host stays 0.0.0.0.
+  KB_PPROF: "1707"
+
 services:
   brain:
     image: ghcr.io/eslider/2dph:api
@@ -35,29 +59,16 @@ services:
     # ./var match the host tools that open the same kb.lbug (#195). Override
     # with KB_UID/KB_GID on hosts with a different account.
     user: "${KB_UID:-1000}:${KB_GID:-1000}"
-    environment: &env
-      HOME: /data
-      HF_HOME: /data/var/hf
-      KB_HOST: 0.0.0.0
-      BRAIN_SEARCH_CACHE: /data/var/cache/web-search.sqlite
-      BRAIN_DB_PROFILES: /secret/db-profiles.yml
-      BRAIN_SEARCH_ENV: /secret/search.env
-      KB_ROOT: /data
-      KB_WORKERS: "4"
-      KB_PORT: "8630"
-      # Ladybug buffer pool. The served DB is ~11 MB (#335), so the old 4 GiB
-      # pool only wasted address space/RSS. Rebuild (index profile) keeps its
-      # own larger pool; the serve/incremental pool stays at 512 MiB — ample
-      # for the DB size while still leaving headroom for concurrent searches.
-      KB_BUFFER_POOL: "536870912"
-      # In-process embedding: the daemon on KBSEARCH_PORT is only started by
-      # the entrypoint when the image carries a working brain-search; embedding
-      # in-process avoids a respawn loop against a dead daemon. The model is
-      # loaded once per process into a shared cache (#335) and reused for every
-      # /search — it is no longer reloaded per request.
-      KBSEARCH_NO_DAEMON: "1"
-      # pprof (heap/cpu) on loopback only; the API host stays 0.0.0.0.
-      KB_PPROF: "1707"
+    environment:
+      <<: *env
+      # Soft Go heap ceiling (#355) for the long-lived serve process only
+      # (index/index-sync keep the default, they legitimately allocate more).
+      # The embedding matrix is ~489 MB live and the ANN snapshot ~5 MB;
+      # without a limit GOGC=100 lets the Go heap grow to ~1.2 GB and anon RSS
+      # to ~1.82 GiB under load against the 2 GiB container cap. 800 MiB keeps
+      # ~300 MB GC headroom and drops anon RSS to ~1.4 GiB (650MiB tested at
+      # ~1.26 GiB) with no latency change.
+      GOMEMLIMIT: "800MiB"
     network_mode: host
     volumes:
       - ./var:/data/var

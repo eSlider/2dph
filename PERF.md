@@ -79,6 +79,40 @@ Fixed in `internal/brain/*.go`: `defer res.Close()` on every QueryResult
 `TestConcurrentSearchesDontExhaustBufferPool` (red without the fix).
 Live proof: `test/stress` at c=8/16 sustained now holds 0% errors.
 
+## Memory profile / headroom (2026-12-16, #355)
+
+Prod `2dph-brain-1` (2 GiB cgroup limit, 1416 leaves, model in-process) held
+~1.82 GiB anon under 8w/32w read stress (no OOM, but thin headroom). Heap
+profile explained it:
+
+- Embedding matrix `loadMatrix` (`potion-multilingual-128m`): **488.6 MB**
+  resident live. The loader allocated the file buffer (~488 MB) and the
+  decoded matrix (~488 MB) at once — ~976 MB transient live, which pushed Go
+  `HeapSys` to ~1.23 GB and anon RSS to ~1.82 GiB under GOGC=100.
+- ANN snapshot `readSnapshot`: **63.6 MB** live, almost all of it
+  `make(map[string]int, 1<<20)` preallocated for 1416 rows. After dropping the
+  oversized hint it is **4.5 MB**.
+- Ladybug buffer pool (`KB_BUFFER_POOL=512 MiB`) is lazy: only ~50 MB C RSS
+  for the 22 MB DB; it is not the driver of the ~1.8 GiB anon.
+- Rest is Go runtime/GC heap growth plus search allocations (the old ANN
+  search retained every scanned candidate).
+
+Fixes in the same change: stream-decode the safetensors matrix in 1 MiB
+chunks (no double buffer), drop the 1M-entry ANN map hint, bounded top-k heap
+in ANN search (no full candidate slice), and `GOMEMLIMIT=800MiB` in compose.
+
+Isolated stand on a copy of the prod DB, 8w/32w × 30s, 0 errors:
+
+| Config | Peak anon (8w / 32w) | Peak cgroup | p50 / p95 / p99 (32w) |
+|---|---|---|---|
+| baseline image | 1.81 / 1.82 GiB | 1.81 / 1.82 GiB | 267 / 349 / 390 ms |
+| fixed, no limit | 1.60 / 1.61 GiB | 1.72 / 1.72 GiB | 269 / 359 / 391 ms |
+| fixed + `GOMEMLIMIT=800MiB` | 1.37 / 1.37 GiB | 1.74 GiB | 244 / 334 / 367 ms |
+| fixed + `GOMEMLIMIT=650MiB` | 1.23 / 1.24 GiB | 1.40 GiB | 266 / 361 / 406 ms |
+
+`GOMEMLIMIT` is a soft limit: the Go runtime GCs earlier instead of growing
+the heap; `650MiB` trades a little GC headroom for another ~130 MB anon.
+
 ## Tuning
 
 - `KB_BUFFER_POOL` (bytes) sizes the Ladybug buffer pool. Compose caps it at
@@ -88,6 +122,9 @@ Live proof: `test/stress` at c=8/16 sustained now holds 0% errors.
 - `KB_PPROF` (port) enables `net/http/pprof` on the API for
   cpu/heap/goroutine profiles (`go tool pprof`). It binds **127.0.0.1 only**
   (never the API host): leave it unset to disable.
+- `GOMEMLIMIT` (Go runtime env, set in compose) caps the Go heap growth; see
+  the profile above. It covers Go heap only — leave room for the C buffer
+  pool under the container limit.
 - `deploy.resources.limits.memory` (compose, brain) = 2 GiB hard ceiling so a
   memory regression is contained instead of eating host swap.
 
