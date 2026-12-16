@@ -245,6 +245,7 @@ func resolveClaim(claim, root, asOf string, includeEvidence bool) (contract.Reso
 	if err != nil {
 		return out, nil // unparsable/unmatched claim → explicit missing, not 500
 	}
+	hits, _ = rank.GateFacts(claim, hits, nil, relevanceGate())
 	matched := make([]string, 0, 5)
 	seen := map[string]bool{}
 	for _, h := range hits {

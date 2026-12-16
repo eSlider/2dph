@@ -103,6 +103,19 @@ vector:
     nprobe: 2000            # cells probed per search. Decision #206: 2000 = full probe, recall@5=1.0,
                             # p50 ~0.4s; 256 = p50 ~0.28s but recall@5 ~0.9 — correctness first, tune later.
 
+# Facts relevance gate (#354): filter-aware facts search returns the nearest
+# confirmed facts for any query, so facts hits must pass a deterministic gate.
+# Info search is unaffected. A vector hit is kept when cosine >= min_score, or
+# when it has lexical support in text/provenance (coverage >= min_coverage),
+# score >= min_lexical_score and score >= top_factor * best fact score. FTS
+# facts hits require coverage >= min_coverage.
+relevance:
+  enabled: true
+  min_score: 0.45
+  min_lexical_score: 0.12
+  min_coverage: 0.30
+  top_factor: 0.75
+
 # Gator mail canon importer (bin/mail/graph.go, D-1.3 #260): read-only hive
 # root of parquet/mail (source=mail/channel=*/dt=*/ on the shared gator var).
 # Machine-local path — put the real value in config.local.yml, never in code.
