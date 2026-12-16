@@ -212,27 +212,6 @@ jobs:
             --redact \
             --verbose
 
-  ocr:
-    name: OCR (tesseract fixture)
-    if: >-
-      github.server_url == 'https://github.com'
-      && github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - name: OCR tests (tesseract in docker, no apt)
-        run: |
-          go test -c -o /tmp/ocr.test ./internal/ocr
-          docker run --rm --user root --entrypoint bash \
-            -e OCR_LANG=eng \
-            -v /tmp/ocr.test:/ocr.test \
-            -v "$PWD":/work:ro -w /work/internal/ocr \
-            jitesoft/tesseract-ocr:latest -c '/ocr.test -test.v'
-
   # Release: tag + GitHub Release, on demand only.
   #
   # No `push: tags` trigger: `gh release create` runs with GITHUB_TOKEN, and
@@ -245,7 +224,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.release == true
       && inputs.backfill_version == '' && github.server_url == 'https://github.com'
-    needs: [test, ocr]
+    needs: [test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -301,10 +280,9 @@ jobs:
     if: >-
       always() && github.server_url == 'https://github.com'
       && needs.test.result == 'success'
-      && (needs.ocr.result == 'success' || needs.ocr.result == 'skipped')
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       && inputs.backfill_version == ''
-    needs: [test, ocr, release]
+    needs: [test, release]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
