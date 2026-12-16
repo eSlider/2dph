@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/eSlider/2dph/internal/config"
+	"github.com/eSlider/2dph/internal/contract"
 )
 
 // fakeSearcher is an injectable Searcher for tests (no python involved).
@@ -93,6 +94,22 @@ func (f *fakeSearcher) AddEdge(_ context.Context, body []byte) ([]byte, error) {
 
 func (f *fakeSearcher) Path(_ context.Context, from, to string, max int) ([]byte, error) {
 	return json.Marshal(map[string]any{"from": from, "to": to, "max": max, "path": []string{from, to}})
+}
+
+func (f *fakeSearcher) Evidence(_ context.Context, ids []string, asOf string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"contract_version": "1.1", "count": len(ids), "as_of": asOf,
+		"results": ids,
+	})
+}
+
+func (f *fakeSearcher) Resolve(_ context.Context, body []byte) ([]byte, error) {
+	var in map[string]any
+	_ = json.Unmarshal(body, &in)
+	return json.Marshal(map[string]any{
+		"contract_version": "1.1", "status": "unconfirmed",
+		"count": 1, "results": []any{}, "ids": in["ids"], "claims": in["claims"],
+	})
 }
 
 func (f *fakeSearcher) count() int {
@@ -431,6 +448,98 @@ func TestSynapseAuthAcceptsBearer(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token code = %d, want 401", rec.Code)
+	}
+}
+
+func TestEvidenceEndpointValidationAndBatch(t *testing.T) {
+	h := NewServer(&fakeSearcher{}, 1)
+	if code, _ := get(t, h, "/evidence"); code != http.StatusBadRequest {
+		t.Fatalf("missing ids code = %d, want 400", code)
+	}
+	if code, _ := get(t, h, "/evidence?ids=a,,b"); code != http.StatusBadRequest {
+		t.Fatalf("empty item code = %d, want 400", code)
+	}
+	if code, _ := get(t, h, "/evidence?ids=a&as_of=01-01-2025"); code != http.StatusBadRequest {
+		t.Fatalf("bad as_of code = %d, want 400", code)
+	}
+	ids := make([]string, 65)
+	for i := range ids {
+		ids[i] = "x"
+	}
+	if code, _ := get(t, h, "/evidence?ids="+strings.Join(ids, ",")); code != http.StatusBadRequest {
+		t.Fatalf("limit code = %d, want 400", code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/evidence?ids=a", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /evidence code = %d, want 405", rec.Code)
+	}
+	code, body := get(t, h, "/evidence?ids=a,b&as_of=2026-06-01")
+	if code != http.StatusOK {
+		t.Fatalf("evidence code = %d body=%s", code, body)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil || out["count"] != float64(2) || out["as_of"] != "2026-06-01" {
+		t.Fatalf("evidence body = %s", body)
+	}
+}
+
+func TestResolveEndpointValidationAndCall(t *testing.T) {
+	h := NewServer(&fakeSearcher{}, 1)
+	if code, _ := get(t, h, "/resolve"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /resolve code = %d, want 405", code)
+	}
+	for _, raw := range []string{`{}`, `not json`, `{"ids":["a"],"as_of":"bad"}`, `{"ids":["a"],"root":"other"}`} {
+		code, body := postJSON(t, h, "/resolve", raw)
+		if code != http.StatusBadRequest {
+			t.Fatalf("invalid resolve %q code = %d, want 400 (%s)", raw, code, body)
+		}
+	}
+	code, body := postJSON(t, h, "/resolve", `{"ids":["a"],"as_of":"2026-06-01","include_evidence":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("resolve code = %d body=%s", code, body)
+	}
+	if !strings.Contains(string(body), `"ids":["a"]`) {
+		t.Fatalf("resolve body = %s", body)
+	}
+}
+
+func TestIngestValidationErrorIs400(t *testing.T) {
+	api := &invalidIngestAPI{fakeSearcher: &fakeSearcher{}}
+	h := NewServer(api, 1)
+	code, body := postJSON(t, h, "/ingest", `{"text":"","source":"x"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid ingest code = %d, want 400 (%s)", code, body)
+	}
+	if !strings.Contains(string(body), "invalid") {
+		t.Fatalf("ingest error body = %s", body)
+	}
+}
+
+type invalidIngestAPI struct{ *fakeSearcher }
+
+func (invalidIngestAPI) Ingest(context.Context, []byte) ([]byte, error) {
+	return nil, contract.Invalidf("leaf 0: text is required")
+}
+
+func TestMCPEvidenceAndResolve(t *testing.T) {
+	h := NewServer(&fakeSearcher{}, 1)
+	code, body := postJSON(t, h, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"evidence","arguments":{"ids":"a,b","as_of":"2026-06-01"}}}`)
+	if code != http.StatusOK || !strings.Contains(string(body), "2026-06-01") {
+		t.Fatalf("mcp evidence: %d %s", code, body)
+	}
+	code, body = postJSON(t, h, "/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evidence","arguments":{"ids":["a"],"as_of":"bad"}}}`)
+	if code != http.StatusOK || !strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("mcp evidence bad as_of: %d %s", code, body)
+	}
+	code, body = postJSON(t, h, "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resolve","arguments":{"ids":["a"],"include_evidence":false}}}`)
+	if code != http.StatusOK || !strings.Contains(string(body), `"isError":false`) {
+		t.Fatalf("mcp resolve: %d %s", code, body)
+	}
+	code, body = postJSON(t, h, "/mcp", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"resolve","arguments":{}}}`)
+	if code != http.StatusOK || !strings.Contains(string(body), `"isError":true`) {
+		t.Fatalf("mcp resolve invalid: %d %s", code, body)
 	}
 }
 

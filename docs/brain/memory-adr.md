@@ -190,7 +190,9 @@ nprobe=2000, #206). Схема Ladybug — внутренняя, меняетс�
 
 ### 4.3 Чтение: read-контракт (один формат на всех поверхностях)
 
-Read-контракт (`internal/contract/read.go`, версия **`1.0`**, MAJOR.MINOR):
+Read-контракт (`internal/contract/read.go`, версия **`1.1`**, MAJOR.MINOR;
+1.0 совместим — тот же MAJOR; 1.1 добавил provenance/status/graph_version и
+batch `/evidence`/`/resolve`, #347):
 каждый ответ несёт `contract_version`; additive-правки — MINOR, breaking —
 MAJOR. Клиенты обязаны принимать любой ответ с тем же MAJOR, игнорировать
 неизвестные поля, отсутствие `contract_version` (сервис до контракта)
@@ -199,8 +201,8 @@ MAJOR. Клиенты обязаны принимать любой ответ с
 | Поверхность | Команда / путь | Формат |
 |-------------|----------------|--------|
 | CLI | `bin/brain/search.go "q" --json`, `get.go <id> --body --json`, `stats.go --json` | read-контракт |
-| HTTP (:8630) | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /openapi.json` | read-контракт (+ raw-граф: `/leafs`, `/edges`, `/path`) |
-| MCP | `POST /mcp`: tools `search` / `get` / `audit` (минимальная поверхность, D20; `stats`/`ingest` — HTTP-only) | read-контракт |
+| HTTP (:8630) | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /evidence?ids=`, `POST /resolve`, `GET /openapi.json` | read-контракт 1.1 (+ raw-граф: `/leafs`, `/edges`, `/path`) |
+| MCP | `POST /mcp`: tools `search` / `get` / `audit` / `evidence` / `resolve` (минимальная поверхность, D20; `stats`/`ingest` — HTTP-only) | read-контракт 1.1 |
 | гейты | `bin/brain/read-contract.go`, `read-contract-db.go` (read-only) | валидация схемы |
 
 Норматив форматов (search/get/stats/audit, отсутствие → отсутствие,
@@ -254,7 +256,7 @@ legacy `var/mail` схлопнулись по ContentHash, #248). Ранее
 | агенты (PicoClaw gateway, `cv/ai-bot`) | MCP `search → get → audit` (`POST /mcp`, :8630) | read-контракт (P-9.4); скилл `picoclaw`, `brain` |
 | gator и будущие сервисные клиенты | HTTP/CLI `--json` | read-контракт; P-9.5 (#241) клиенты поверх него; запись gator — свой контракт `contract.Record` (G-8.0, #73) |
 | cv / job-пайплайн | `search → get → audit`, `/stats` | read-контракт + аудит-рецепты (#52) |
-| скрипты стека | CLI `bin/brain/*.go --json` | read-контракт (версия `1.0`); гейты — `read-contract*.go` |
+| скрипты стека | CLI `bin/brain/*.go --json` | read-контракт (версия `1.1`, 1.0 совместим); гейты — `read-contract*.go` |
 | оператор/аудитор | `bin/brain/*`, `bin/facts/*`, `audit-card.go` | write-контракт (запись), read-контракт, SoT, L-9 |
 
 Все клиенты обязаны: принимать MAJOR-совместимые ответы, игнорировать
@@ -278,7 +280,8 @@ legacy `var/mail` схлопнулись по ContentHash, #248). Ранее
 - Write-контракт: [`docs/brain/contract.md`](contract.md) (P-9.2/#235,
   P-9.3/#13) + `internal/contract` (Leaf, ContentHash, адаптеры).
 - Read-контракт: [`docs/brain/read-contract.md`](read-contract.md)
-  (P-9.4/#240) + `internal/contract/read.go` (`contract_version 1.0`).
+  (P-9.4/#240, 1.x provenance/batch #347) + `internal/contract/read.go`
+  (`contract_version 1.1`).
 - Аудит: [`docs/facts/audit-recipes.md`](../facts/audit-recipes.md) (#52/#56),
   L-9 (#229–234), SoT `var/audit/source-of-truth.yml` (L-9.1 #230),
   `bin/facts/audit-card.go` (#231), формальные проверки (#232).

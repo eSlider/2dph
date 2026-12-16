@@ -157,7 +157,8 @@ func leafHitByID(id string, score float64) (Hit, error) {
 		return Hit{}, fmt.Errorf("brain not open")
 	}
 	stmt, err := conn.Prepare(
-		"MATCH (l:Leaf {id:$id}) RETURN l.id, l.text, l.root, l.source, l.confidence, l.valid_from, l.valid_to",
+		"MATCH (l:Leaf {id:$id}) RETURN l.id, l.text, l.root, l.source, l.confidence, l.valid_from, l.valid_to, " +
+			"l.external_id, l.source_rev, l.loc, l.how, l.observed_at",
 	)
 	if err != nil {
 		return Hit{}, err
@@ -179,12 +180,20 @@ func leafHitByID(id string, score float64) (Hit, error) {
 	if err != nil || len(vals) < 7 {
 		return Hit{}, fmt.Errorf("leaf row")
 	}
-	return Hit{
+	h := Hit{
 		ID: fmt.Sprint(vals[0]), Text: fmt.Sprint(vals[1]),
 		Root: fmt.Sprint(vals[2]), Source: fmt.Sprint(vals[3]),
 		Confidence: fmt.Sprint(vals[4]), ValidFrom: nullStr(vals[5]),
 		ValidTo: nullStr(vals[6]), Score: score,
-	}, nil
+	}
+	if len(vals) >= 12 {
+		h.ExternalID = nullStr(vals[7])
+		h.SourceRev = nullStr(vals[8])
+		h.Loc = nullStr(vals[9])
+		h.How = nullStr(vals[10])
+		h.ObservedAt = nullStr(vals[11])
+	}
+	return h, nil
 }
 
 // annParams returns the active ANN params (config or ann defaults), with

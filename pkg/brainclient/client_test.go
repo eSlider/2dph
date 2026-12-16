@@ -65,7 +65,7 @@ func TestSearchTyped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	if resp.ContractVersion != contract.ReadContractVersion || resp.Count != 1 {
+	if !contract.CompatibleVersion(resp.ContractVersion) || resp.Count != 1 {
 		t.Fatalf("typed response mismatch: %+v", resp)
 	}
 	if len(resp.Results) != 1 || resp.Results[0].ID != "abc123" {

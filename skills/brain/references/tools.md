@@ -11,3 +11,5 @@ Serve: `bin/brain/serve.go` (`GET /openapi.json`, `POST /mcp`).
 - `edges` — adjacency: synapses of one leaf
 - `addedge` — add a synapse (leaf A → leaf B)
 - `path` — shortest path between two leafs
+- `evidence` — batch provenance/evidence/status for leaf ids (max 64)
+- `resolve` — batch resolve ids/claims → status, citations/evidence, conflicts

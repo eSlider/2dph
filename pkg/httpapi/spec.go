@@ -17,18 +17,20 @@ type Op struct {
 }
 
 const (
-	PathHealth  = "/health"
-	PathSearch  = "/search"
-	PathGet     = "/get"
-	PathStats   = "/stats"
-	PathAudit   = "/audit"
-	PathIngest  = "/ingest"
-	PathLeafs   = "/leafs"
-	PathEdges   = "/edges"
-	PathAddEdge = "/addedge"
-	PathPath    = "/path"
-	PathOpenAPI = "/openapi.json"
-	PathMCP     = "/mcp"
+	PathHealth   = "/health"
+	PathSearch   = "/search"
+	PathGet      = "/get"
+	PathStats    = "/stats"
+	PathAudit    = "/audit"
+	PathIngest   = "/ingest"
+	PathLeafs    = "/leafs"
+	PathEdges    = "/edges"
+	PathAddEdge  = "/addedge"
+	PathPath     = "/path"
+	PathEvidence = "/evidence"
+	PathResolve  = "/resolve"
+	PathOpenAPI  = "/openapi.json"
+	PathMCP      = "/mcp"
 )
 
 var Ops = []Op{
@@ -101,6 +103,25 @@ var Ops = []Op{
 			{Name: "max", In: "query", Type: "integer", Description: "max path length (default 6, max 10)"},
 		},
 	},
+	{
+		Path: PathEvidence, Method: "get", ID: "evidence", Summary: "batch provenance/evidence/status for leaf ids (max 64)",
+		MCP: true,
+		Params: []Param{
+			{Name: "ids", In: "query", Type: "string", Description: "comma-separated leaf ids (1..64)", Required: true},
+			{Name: "as_of", In: "query", Type: "string", Description: "YYYY-MM-DD; expiry/status as-of day (default today UTC)"},
+		},
+	},
+	{
+		Path: PathResolve, Method: "post", ID: "resolve", Summary: "batch resolve ids/claims → status, citations/evidence, conflicts",
+		MCP: true,
+		Params: []Param{
+			{Name: "ids", In: "body", Type: "array", Description: "leaf ids (sum with claims 1..64)"},
+			{Name: "claims", In: "body", Type: "array", Description: "claim strings resolved via FTS (sum with ids 1..64)"},
+			{Name: "as_of", In: "body", Type: "string", Description: "YYYY-MM-DD as-of day for expiry/status"},
+			{Name: "root", In: "body", Type: "string", Description: "facts or info (filter claims)"},
+			{Name: "include_evidence", In: "body", Type: "boolean", Description: "include evidence[] arrays (default true)"},
+		},
+	},
 	{Path: PathOpenAPI, Method: "get", ID: "openapi", Summary: "OpenAPI 3 document for this server"},
 }
 
@@ -140,7 +161,7 @@ func OpenAPI() map[string]any {
 		"openapi": "3.0.3",
 		"info": map[string]any{
 			"title":       "2dph brain",
-			"version":     "1",
+			"version":     "1.1",
 			"description": "Same handlers as bin/brain/serve.go. MCP tools at POST /mcp match these paths.",
 		},
 		"paths": paths,

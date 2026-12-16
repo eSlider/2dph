@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/eSlider/2dph/internal/brain/rank"
@@ -40,6 +41,10 @@ func (HTTP) Search(ctx context.Context, query string, limit int, asOf, root, sor
 	if err != nil {
 		return nil, err
 	}
+	gv, err := applyProvenanceToHits(hits, asOf)
+	if err != nil {
+		return nil, err
+	}
 	for i := range hits {
 		if hits[i].Text != "" {
 			runes := []rune(hits[i].Text)
@@ -55,51 +60,50 @@ func (HTTP) Search(ctx context.Context, query string, limit int, asOf, root, sor
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(toJSONOut(hits, query, root, asOf, webOut)); err != nil {
+	if err := enc.Encode(toJSONOut(hits, query, root, asOf, webOut, gv)); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
 func (HTTP) Get(_ context.Context, id string, body bool) ([]byte, error) {
-	brainMu.RLock()
-	defer brainMu.RUnlock()
-	if conn == nil {
-		return nil, fmt.Errorf("brain not open")
-	}
-	stmt, err := conn.Prepare(
-		"MATCH (l:Leaf {id:$id}) RETURN l.id, l.text, l.root, l.confidence, l.source, l.type",
-	)
+	p, gv, err := lookupLeafProvenance(id, "")
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	res, err := conn.Execute(stmt, map[string]any{"id": id})
-	if err != nil {
-		return nil, err
-	}
-	defer res.Close()
-	if !res.HasNext() {
-		return nil, fmt.Errorf("no leaf %s", id)
-	}
-	row, err := res.Next()
-	if err != nil {
-		return nil, err
-	}
-	vals, err := row.GetAsSlice()
-	if err != nil || len(vals) < 6 {
-		return nil, fmt.Errorf("leaf row")
-	}
-	out := map[string]any{
-		"id":               fmt.Sprint(vals[0]),
-		"root":             fmt.Sprint(vals[2]),
-		"confidence":       fmt.Sprint(vals[3]),
-		"source":           fmt.Sprint(vals[4]),
-		"type":             fmt.Sprint(vals[5]),
-		"contract_version": contract.ReadContractVersion,
+	rec := p.Rec
+	out := contract.GetResponse{
+		ContractVersion: contract.ReadContractVersion,
+		SchemaVersion:   contract.ReadSchemaVersion,
+		ID:              rec.ID,
+		Root:            rec.Root,
+		Confidence:      rec.Confidence,
+		Source:          rec.Source,
+		Type:            rec.Type,
+		ValidFrom:       rec.ValidFrom,
+		ValidTo:         rec.ValidTo,
+		ExternalID:      rec.ExternalID,
+		SourceRev:       rec.SourceRev,
+		Loc:             rec.Loc,
+		How:             rec.How,
+		ObservedAt:      rec.ObservedAt,
+		Evidence:        p.Evidence,
+		Status:          p.Status,
+		ConflictsWith:   p.ConflictsWith,
+		Supersedes:      p.Supersedes,
+		SupersededBy:    p.SupersededBy,
+		GraphVersion:    gv,
+		CreatedAt:       rec.CreatedAt,
+		UpdatedAt:       rec.UpdatedAt,
 	}
 	if body {
-		out["text"] = fmt.Sprint(vals[1])
+		out.Text = rec.Text
+	} else {
+		runes := []rune(rec.Text)
+		if len(runes) > 280 {
+			runes = runes[:280]
+		}
+		out.Snippet = string(runes)
 	}
 	return json.Marshal(out)
 }
@@ -137,7 +141,203 @@ func (HTTP) Stats(context.Context) ([]byte, error) {
 		"pack_mtime": fresh.PackMtime, "stale": fresh.Stale, "stale_after": fresh.StaleAfter,
 		"last_error":       fresh.LastError,
 		"contract_version": contract.ReadContractVersion,
+		"schema_version":   contract.ReadSchemaVersion,
+		"graph_version":    ComputeGraphVersion(dbPath()),
 	})
+}
+
+// Evidence returns provenance/status/evidence for a batch of ids in request
+// order. Missing ids get found=false/status=missing, never an HTTP 500.
+func (HTTP) Evidence(_ context.Context, ids []string, asOf string) ([]byte, error) {
+	if len(ids) == 0 {
+		return nil, contract.Invalidf("evidence: ids required")
+	}
+	if len(ids) > contract.MaxBatchIDs {
+		return nil, contract.Invalidf("evidence: ids limit %d exceeded (%d)", contract.MaxBatchIDs, len(ids))
+	}
+	if !contract.ValidDay(asOf) {
+		return nil, contract.Invalidf("evidence: as_of %q is not YYYY-MM-DD", asOf)
+	}
+	prov, gv, err := loadProvenance(ids, asOf)
+	if err != nil {
+		return nil, err
+	}
+	res := make([]contract.BatchItem, 0, len(ids))
+	for _, id := range ids {
+		res = append(res, batchItemFromProvenance(id, prov[id], true))
+	}
+	return json.Marshal(contract.EvidenceResponse{
+		ContractVersion: contract.ReadContractVersion,
+		SchemaVersion:   contract.ReadSchemaVersion,
+		GraphVersion:    gv,
+		Count:           len(res),
+		Results:         res,
+	})
+}
+
+// Resolve executes POST /resolve for ids and/or claims with explicit
+// statuses (missing/expired/conflict), deterministic aggregate verdict,
+// citations/evidence when include_evidence != false.
+func (HTTP) Resolve(_ context.Context, body []byte) ([]byte, error) {
+	req, err := contract.ValidateResolveRequest(body)
+	if err != nil {
+		return nil, err
+	}
+	if !brainOpen() {
+		return nil, fmt.Errorf("brain not open")
+	}
+	includeEvidence := true
+	if req.IncludeEvidence != nil {
+		includeEvidence = *req.IncludeEvidence
+	}
+	prov, gv, err := loadProvenance(req.IDs, req.AsOf)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]contract.BatchItem, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		results = append(results, batchItemFromProvenance(id, prov[id], includeEvidence))
+	}
+	claims := make([]contract.ResolveClaim, 0, len(req.Claims))
+	for _, claim := range req.Claims {
+		rc, err := resolveClaim(claim, req.Root, req.AsOf, includeEvidence)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, rc)
+	}
+	statuses := make([]string, 0, len(results)+len(claims))
+	conflictSet := map[string]struct{}{}
+	for _, it := range results {
+		statuses = append(statuses, it.Status)
+		for _, id := range it.ConflictsWith {
+			conflictSet[id] = struct{}{}
+		}
+	}
+	for _, c := range claims {
+		statuses = append(statuses, c.Status)
+		for _, id := range c.Conflicts {
+			conflictSet[id] = struct{}{}
+		}
+	}
+	conflicts := make([]string, 0, len(conflictSet))
+	for id := range conflictSet {
+		conflicts = append(conflicts, id)
+	}
+	sort.Strings(conflicts)
+	return json.Marshal(contract.ResolveResponse{
+		ContractVersion: contract.ReadContractVersion,
+		SchemaVersion:   contract.ReadSchemaVersion,
+		GraphVersion:    gv,
+		AsOf:            req.AsOf,
+		Root:            req.Root,
+		Status:          aggregateStatus(statuses),
+		Count:           len(results) + len(claims),
+		Results:         results,
+		Claims:          claims,
+		Conflicts:       conflicts,
+	})
+}
+
+func resolveClaim(claim, root, asOf string, includeEvidence bool) (contract.ResolveClaim, error) {
+	out := contract.ResolveClaim{Claim: claim, Status: contract.StatusMissing}
+	hits, err := queryFTS(claim, 10)
+	if err != nil {
+		return out, nil // unparsable/unmatched claim → explicit missing, not 500
+	}
+	matched := make([]string, 0, 5)
+	seen := map[string]bool{}
+	for _, h := range hits {
+		if root != "" && h.Root != root {
+			continue
+		}
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		matched = append(matched, h.ID)
+		if len(matched) >= 5 {
+			break
+		}
+	}
+	if len(matched) == 0 {
+		return out, nil
+	}
+	prov, _, err := loadProvenance(matched, asOf)
+	if err != nil {
+		return out, err
+	}
+	statuses := make([]string, 0, len(matched))
+	for _, id := range matched {
+		p := prov[id]
+		it := batchItemFromProvenance(id, p, includeEvidence)
+		if p != nil {
+			it.Claim = ""
+		}
+		out.Evidence = append(out.Evidence, it)
+		statuses = append(statuses, it.Status)
+		for _, cid := range it.ConflictsWith {
+			out.Conflicts = append(out.Conflicts, cid)
+		}
+	}
+	out.Conflicts = sortedUnique(out.Conflicts)
+	out.Found = len(out.Evidence) > 0
+	out.Status = aggregateStatus(statuses)
+	return out, nil
+}
+
+// aggregateStatus folds per-item statuses deterministically:
+// conflict > confirmed (only if every found item is confirmed) > expired
+// (only if every found item is expired) > missing (nothing found) >
+// unconfirmed.
+func aggregateStatus(statuses []string) string {
+	if len(statuses) == 0 {
+		return contract.StatusMissing
+	}
+	anyFound := false
+	allConfirmed := true
+	allExpired := true
+	anyConflict := false
+	anyUnconfirmed := false
+	for _, s := range statuses {
+		switch s {
+		case contract.StatusConflict:
+			anyConflict = true
+			anyFound = true
+			allConfirmed = false
+			allExpired = false
+		case contract.StatusConfirmed:
+			anyFound = true
+			allExpired = false
+		case contract.StatusExpired:
+			anyFound = true
+			allConfirmed = false
+		case contract.StatusMissing:
+			allConfirmed = false
+			allExpired = false
+		default:
+			anyFound = true
+			anyUnconfirmed = true
+			allConfirmed = false
+			allExpired = false
+		}
+	}
+	if anyConflict {
+		return contract.StatusConflict
+	}
+	if anyFound && allConfirmed {
+		return contract.StatusConfirmed
+	}
+	if anyFound && allExpired {
+		return contract.StatusExpired
+	}
+	if !anyFound {
+		return contract.StatusMissing
+	}
+	if anyUnconfirmed || !allConfirmed {
+		return contract.StatusUnconfirmed
+	}
+	return contract.StatusUnconfirmed
 }
 
 func (HTTP) Audit(context.Context) ([]byte, error) {
@@ -284,7 +484,7 @@ func refreshBrainLocked() error {
 func parseIngestLeafs(raw []byte) ([]LeafInput, error) {
 	var payload any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
+		return nil, contract.Invalidf("ingest: invalid json: %v", err)
 	}
 	var objs []map[string]any
 	switch t := payload.(type) {
@@ -292,7 +492,7 @@ func parseIngestLeafs(raw []byte) ([]LeafInput, error) {
 		for _, x := range t {
 			m, ok := x.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("list items must be objects")
+				return nil, contract.Invalidf("ingest: list items must be objects")
 			}
 			objs = append(objs, m)
 		}
@@ -301,7 +501,7 @@ func parseIngestLeafs(raw []byte) ([]LeafInput, error) {
 			for _, x := range leafs {
 				m, ok := x.(map[string]any)
 				if !ok {
-					return nil, fmt.Errorf("leafs items must be objects")
+					return nil, contract.Invalidf("ingest: leafs items must be objects")
 				}
 				objs = append(objs, m)
 			}
@@ -309,30 +509,52 @@ func parseIngestLeafs(raw []byte) ([]LeafInput, error) {
 			objs = []map[string]any{t}
 		}
 	default:
-		return nil, fmt.Errorf("json must be object, list, or {leafs:[...]}")
+		return nil, contract.Invalidf("ingest: json must be object, list, or {leafs:[...]}")
 	}
 	out := make([]LeafInput, 0, len(objs))
-	for _, m := range objs {
-		lf := LeafInput{
-			Text: fmt.Sprint(m["text"]), Source: fmt.Sprint(m["source"]),
-			Root: fmt.Sprint(m["root"]), Confidence: fmt.Sprint(m["confidence"]),
-			SourceRev: fmt.Sprint(m["source_rev"]), How: fmt.Sprint(m["how"]),
-			Loc: fmt.Sprint(m["loc"]), Type: fmt.Sprint(m["type"]),
-			ValidFrom: fmt.Sprint(m["valid_from"]), ValidTo: fmt.Sprint(m["valid_to"]),
-			ExternalID: fmt.Sprint(m["external_id"]), ObservedAt: fmt.Sprint(m["observed_at"]),
+	for i, m := range objs {
+		typ := ingestField(m, "type")
+		if typ == "" {
+			typ = ingestField(m, "type_")
 		}
-		if lf.Text == "<nil>" {
-			lf.Text = ""
+		leaf := contract.Leaf{
+			Source: ingestField(m, "source"), ExternalID: ingestField(m, "external_id"),
+			Kind: typ, Text: ingestField(m, "text"),
+			Root: ingestField(m, "root"), Confidence: ingestField(m, "confidence"),
+			SourceRev: ingestField(m, "source_rev"), How: ingestField(m, "how"),
+			Loc: ingestField(m, "loc"), ValidFrom: ingestField(m, "valid_from"),
+			ValidTo: ingestField(m, "valid_to"), ObservedAt: ingestField(m, "observed_at"),
+		}.Normalize()
+		check := leaf
+		if check.ExternalID == "" {
+			// Legacy /ingest clients (cron/mailsync) predate external_id; keep
+			// it empty to preserve ContentHash/id, validate everything else.
+			check.ExternalID = check.ContentHash()
 		}
-		if lf.Source == "<nil>" {
-			lf.Source = ""
+		if err := check.Validate(); err != nil {
+			return nil, contract.Invalidf("leaf %d: %v", i, err)
 		}
-		if lf.Text == "" || lf.Source == "" {
-			return nil, fmt.Errorf("each leaf needs text and source")
-		}
-		out = append(out, lf)
+		out = append(out, LeafInput{
+			Text: leaf.Text, Source: leaf.Source, Root: leaf.Root,
+			Confidence: leaf.Confidence, SourceRev: leaf.SourceRev,
+			How: leaf.How, Loc: leaf.Loc, Type: leaf.Kind,
+			ValidFrom: leaf.ValidFrom, ValidTo: leaf.ValidTo,
+			ExternalID: leaf.ExternalID, ObservedAt: leaf.ObservedAt,
+		})
 	}
 	return out, nil
+}
+
+func ingestField(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s := fmt.Sprint(v)
+	if s == "<nil>" {
+		return ""
+	}
+	return s
 }
 
 func asInt(v any) int64 {

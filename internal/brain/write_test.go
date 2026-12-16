@@ -295,6 +295,116 @@ func TestParseIngestLeafsContractFields(t *testing.T) {
 	}
 }
 
+// Repeat upsert must keep the first non-empty observed_at and created_at
+// (contract.md promise) while updating updated_at; empty Ok.
+func TestUpsertPreservesObservedAtAndCreatedAt(t *testing.T) {
+	db, conn := openTestDB(t)
+	defer db.Close()
+	defer conn.Close()
+
+	id, err := UpsertLeaf(conn, LeafInput{
+		Text: "alice repeat leaf", Source: "mail", ExternalID: "msg-77",
+		Type: "mail", ObservedAt: "2026-08-31T09:15:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTimes := func() (obs, created, updated string) {
+		t.Helper()
+		stmt, perr := conn.Prepare("MATCH (l:Leaf {id:$id}) RETURN l.observed_at, l.created_at, l.updated_at")
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		defer stmt.Close()
+		r2, e2 := conn.Execute(stmt, map[string]any{"id": id})
+		if e2 != nil {
+			t.Fatal(e2)
+		}
+		defer r2.Close()
+		if !r2.HasNext() {
+			t.Fatal("leaf not found")
+		}
+		row, e3 := r2.Next()
+		if e3 != nil {
+			t.Fatal(e3)
+		}
+		vals, e4 := row.GetAsSlice()
+		if e4 != nil || len(vals) < 3 {
+			t.Fatalf("row: %v %v", vals, e4)
+		}
+		return nullStr(vals[0]), nullStr(vals[1]), nullStr(vals[2])
+	}
+	obs1, created1, updated1 := readTimes()
+	if obs1 != "2026-08-31T09:15:00Z" {
+		t.Fatalf("first observed_at = %q", obs1)
+	}
+	if created1 == "" || updated1 == "" {
+		t.Fatalf("created_at/updated_at empty: %q/%q", created1, updated1)
+	}
+
+	// repeat with empty ObservedAt: first observed_at must survive
+	if _, err := UpsertLeaf(conn, LeafInput{
+		Text: "alice repeat leaf", Source: "mail", ExternalID: "msg-77", Type: "mail",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	obs2, created2, updated2 := readTimes()
+	if obs2 != obs1 {
+		t.Fatalf("repeat empty observed_at overwrote first: got %q want %q", obs2, obs1)
+	}
+	if created2 != created1 {
+		t.Fatalf("created_at changed: got %q want %q", created2, created1)
+	}
+	if updated2 == "" {
+		t.Fatal("updated_at missing after repeat")
+	}
+
+	// repeat with another explicit observed_at: first non-empty still wins
+	if _, err := UpsertLeaf(conn, LeafInput{
+		Text: "alice repeat leaf", Source: "mail", ExternalID: "msg-77", Type: "mail",
+		ObservedAt: "2026-09-01T10:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	obs3, _, _ := readTimes()
+	if obs3 != obs1 {
+		t.Fatalf("first observed_at overwritten by later explicit: got %q want %q", obs3, obs1)
+	}
+}
+
+func TestParseIngestLeafsNormalizationAndValidation(t *testing.T) {
+	// legacy valid request: no external_id/type -> normalized, accepted
+	leafs, err := parseIngestLeafs([]byte(`{"text":"  hi  ","source":"docs","root":"info"}`))
+	if err != nil {
+		t.Fatalf("legacy valid ingest rejected: %v", err)
+	}
+	if len(leafs) != 1 || leafs[0].Text != "hi" || leafs[0].Type != "reference" ||
+		leafs[0].Root != "info" || leafs[0].Confidence != "confirmed" || leafs[0].Loc != "docs" {
+		t.Fatalf("normalized leaf = %+v", leafs[0])
+	}
+	bad := []struct {
+		body string
+		want string
+	}{
+		{`{"text":"   ","source":"docs"}`, "text"},
+		{`{"text":"hi","source":"  "}`, "source"},
+		{`{"text":"hi","source":"docs","valid_from":"2026-13-40"}`, "valid_from"},
+		{`{"text":"hi","source":"docs","observed_at":"yesterday"}`, "observed_at"},
+		{`not json`, "invalid"},
+	}
+	for _, tc := range bad {
+		_, err := parseIngestLeafs([]byte(tc.body))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("body %s: err=%v want %q", tc.body, err, tc.want)
+		}
+	}
+	// valid_from ISO timestamp normalized to day
+	leafs, err = parseIngestLeafs([]byte(`{"text":"hi","source":"docs","valid_from":"2026-01-01T10:00:00Z"}`))
+	if err != nil || leafs[0].ValidFrom != "2026-01-01" {
+		t.Fatalf("valid_from normalize: %+v err=%v", leafs, err)
+	}
+}
+
 // openTestDB открывает свежую БД со схемой в t.TempDir().
 func openTestDB(t *testing.T) (*lbug.Database, *lbug.Connection) {
 	t.Helper()

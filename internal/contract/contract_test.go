@@ -61,6 +61,31 @@ func TestValidateOK(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsBadDatesAndNormalizes(t *testing.T) {
+	l := aliceLeaf()
+	l.ValidFrom = "2026-13-40"
+	if err := l.Validate(); err == nil || !strings.Contains(err.Error(), "valid_from") {
+		t.Fatalf("bad valid_from: %v", err)
+	}
+	l = aliceLeaf()
+	l.ObservedAt = "yesterday"
+	if err := l.Validate(); err == nil || !strings.Contains(err.Error(), "observed_at") {
+		t.Fatalf("bad observed_at: %v", err)
+	}
+	l = aliceLeaf()
+	l.ObservedAt = ""
+	l.ValidFrom = "2026-01-01T10:00:00Z"
+	l = l.Normalize()
+	if err := l.Validate(); err != nil {
+		t.Fatalf("normalized ISO valid_from should be accepted: %v", err)
+	}
+	n := Leaf{Source: "  mail ", Text: "  a\r\nb  ", ValidFrom: "2026-01-01T10:00:00Z"}.Normalize()
+	if n.Source != "mail" || n.Text != "a\nb" || n.Root != "info" || n.Confidence != "confirmed" ||
+		n.Kind != "reference" || n.ValidFrom != "2026-01-01" || n.Loc != "mail" {
+		t.Fatalf("normalize = %+v", n)
+	}
+}
+
 func TestContentHashDeterministic(t *testing.T) {
 	a := aliceLeaf().ContentHash()
 	b := aliceLeaf().ContentHash()

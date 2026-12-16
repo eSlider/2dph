@@ -17,8 +17,8 @@
 | Поверхность | Команда / путь |
 |-------------|----------------|
 | CLI | `bin/brain/search.go "q" --json`, `bin/brain/get.go <id> --json`, `bin/brain/stats.go --json` |
-| HTTP | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit` (:8630) |
-| MCP | tools `search` / `get` / `audit` (`POST /mcp`; `stats` — HTTP-only, минимальная MCP-поверхность D20) |
+| HTTP | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /evidence?ids=`, `POST /resolve` (:8630) |
+| MCP | tools `search` / `get` / `audit` / `evidence` / `resolve` (`POST /mcp`; `stats`/`ingest` — HTTP-only, минимальная MCP-поверхность D20) |
 | Клиент | SDK `pkg/brainclient`, CLI `bin/brain/client.go search|get|stats|audit` (P-9.5, раздел «Клиентский слой») |
 
 Все поверхности отдают один и тот же JSON (схемы ниже); HTTP/MCP — тонкий
@@ -29,7 +29,9 @@
 ## Версионность контракта
 
 Каждый ответ несёт поле **`contract_version`** (semver `MAJOR.MINOR`,
-сейчас `1.0`). Правки контракта:
+сейчас `1.1`; `1.0` остаётся совместимым — тот же MAJOR). Новые поля 1.1
+аддитивны и опциональны (`omitempty`): старые клиенты их игнорируют, старые
+ответы без них проходят валидаторы. Правки контракта:
 
 - **additive** (minor bump): новое опциональное поле, уточнение доков, новый
   домен значения. Обратно совместимо — старые клиенты работают без изменений.
@@ -59,6 +61,8 @@
 | Поле | Тип | Обязательно | Смысл |
 |------|-----|-------------|-------|
 | `contract_version` | string | да | версия контракта, `MAJOR.MINOR` |
+| `schema_version` | string | нет | 1.1: версия схемы ответа (`1.1`) |
+| `graph_version` | string | нет | 1.1: snapshot id состояния БД (см. «Версии графа») |
 | `query` | string | да | переданный запрос |
 | `root_filter` | string | да | `facts` / `info`; `""` = все корни |
 | `as_of` | string | нет | `YYYY-MM-DD` (D24), фильтр валидности |
@@ -78,6 +82,17 @@
 | `snippet` | string | нет | до 280 рун текста |
 | `valid_from` / `valid_to` | string | нет | `YYYY-MM-DD` (D24) |
 | `hops` | array | нет | обход `--hop N` (`id`/`label`/`name`/`depth`) |
+| `source` | string | нет | 1.1: корпус/источник (у facts `"S1 x S2"`) |
+| `external_id` | string | нет | 1.1: ref источника |
+| `source_rev` | string | нет | 1.1: ревизия источника |
+| `loc` | string | нет | 1.1: evidence pointer (путь/репо) |
+| `how` | string | нет | 1.1: как получено (`kb/index`, `facts/extract`, …) |
+| `observed_at` | string | нет | 1.1: когда контент увиден (`YYYY-MM-DD` или RFC3339) |
+| `evidence` | array | нет | 1.1: `{source, loc, source_rev, observed_at, kind}` — по записи на независимый источник (`"S1 x S2"` → 2) |
+| `status` | string | нет | 1.1: `confirmed` / `unconfirmed` / `conflict` / `expired` (правило ниже) |
+| `conflicts_with` | array | нет | 1.1: id явных конфликтов (SYNAPTIC `conflict`/`conflicts_with`, обе стороны) |
+| `supersedes` / `superseded_by` | array | нет | 1.1: версии того же `(source, external_id)` по `observed_at` |
+| `graph_version` | string | нет | 1.1: snapshot id состояния БД (как top-level) |
 
 `web` блок: `status` (обязательно: `ok`/`throttled`/`skipped`/`refused`/…),
 `note`, `cached`, `results[]` (`rank`/`title`/`url`/`snippet`/`engine`).
@@ -95,6 +110,12 @@
 | `valid_from` / `valid_to` | string | нет | `YYYY-MM-DD` (D24) |
 | `snippet` | string | нет | без `--body` (до 280 рун) |
 | `text` | string | нет | только с `--body` (полный текст) |
+| `schema_version` / `graph_version` | string | нет | 1.1: версия схемы и snapshot id БД |
+| `external_id` / `source_rev` / `loc` / `how` / `observed_at` | string | нет | 1.1: provenance (HTTP `/get` отдаёт те же поля, что CLI) |
+| `evidence` | array | нет | 1.1: как в `search` |
+| `status` | string | нет | 1.1: как в `search` |
+| `conflicts_with` / `supersedes` / `superseded_by` | array | нет | 1.1: как в `search` |
+| `created_at` / `updated_at` | string | нет | 1.1: штампы upsert (RFC3339; `created_at` не меняется) |
 
 `text` и `snippet` взаимоисключающие: `--body` → `text`, иначе `snippet`.
 
@@ -106,11 +127,15 @@
 | `total` | int | да | всего leafs (`>= 0`) |
 | `by_root` | object | да | `{"facts": N, "info": N}` — фактические корни |
 | `db` | string | да | путь к kb.lbug |
+| `schema_version` | string | нет | 1.1: версия схемы ответа |
+| `graph_version` | string | нет | 1.1: snapshot id состояния БД |
+| `index_at` | string | нет | время последнего index-цикла (freshness, если есть) |
 | `model` | string | нет | CLI-расширение: id embedding-модели |
 | `ann` | object | нет | HTTP-расширение: статус ANN-индекса |
 
-Required-ядро едино для CLI и HTTP; `model` и `ann` — аддитивные расширения
-поверхностей (клиент не должен на них полагаться).
+Required-ядро едино для CLI и HTTP; `model`, `ann`, `schema_version`,
+`graph_version`, `index_at` — аддитивные расширения поверхностей (клиент не
+должен на них полагаться при отсутствии).
 
 ### audit — `GET /audit` / MCP `audit`
 
@@ -146,6 +171,77 @@ write-контракту — `bin/brain/audit-contract.go` (своя схема 
 - `web`-блок держится отдельно от графовых hits: «наши» vs «не наши».
   `throttled`/`skipped`/`refused` — не доказательство отсутствия.
 
+## Provenance 1.1: поля и детерминированный `status`
+
+Provenance строится **только из существующих данных БД**, без выдумок:
+
+- `source`, `external_id`, `source_rev`, `loc`, `how`, `observed_at`,
+  `valid_from`, `valid_to` — колонки leaf (`observed_at` теперь экспонируется
+  и в `/search`, и в `/get` HTTP/CLI).
+- `evidence[]` — развёртка `source` по документированному разделителю facts
+  `" x "` (trim, дедуп): одна запись `{source, loc, source_rev,
+  observed_at, kind}` на независимый источник; `kind` = `type` листа.
+- `conflicts_with[]` — SYNAPTIC-рёбра `conflict`/`conflicts_with` (обе
+  стороны); пусто, если явных конфликтов нет.
+- `supersedes[]` / `superseded_by[]` — цепочка версий **на чтении**: листья
+  с тем же `(source, external_id)` (непустой `external_id`), упорядоченные
+  по `observed_at` (пустой первый), tie-break по `id`. Более старые → в
+  `supersedes[]`, более новые → в `superseded_by[]`. Отдельных колонок/миграций
+  для цепочки нет.
+- `status` — детерминированное правило (первое сработавшее):
+  1. `expired` — `as_of` (если не передан — сегодня UTC) вне
+     `[valid_from, valid_to]` (пустые границы открыты);
+  2. `conflict` — есть `conflicts_with[]`, `confidence=conflict`, либо
+     `root=facts` и `confidence` ∈ `{hypothesis, partial}` (неразрешённый
+     D16 2v2);
+  3. `confirmed` — `root=facts`, `confidence` пустой или `confirmed` и
+     **≥2 независимых источника** в `source` (`"S1 x S2"`);
+  4. `unconfirmed` — иначе (`info`, один источник, иной confidence).
+  Пустое/неизвестное не выдумывается: такой leaf получает `unconfirmed`.
+  Для факта с одним источником статус `unconfirmed` — evidence-first.
+
+## Версии графа: `graph_version`, `schema_version`, `index_at`
+
+- **`graph_version`** — стабильный snapshot id текущего состояния БД:
+  `sha256[:16]` от пути kb.lbug, его `size`/`mtime` и `index_at` freshness.
+  Стабилен, пока файл БД не менялся; изменяется после записи/переиндексации.
+  Для инвалидации кэша клиент сравнивает **равенство** `graph_version`
+  (не порядок). Присутствует в `/search` (top-level и каждом hit), `/get`,
+  `/stats`, `/evidence`, `/resolve`.
+- **`schema_version`** — версия JSON-схемы ответа (аддитивно `1.1` на линии
+  1.x); **`index_at`** — время последнего index-цикла (freshness, если
+  есть; в `/stats` не дублируется).
+- `status` в `/search` считается по переданному `as_of`; в `/get` — на
+  сегодня UTC; в `/evidence`/`/resolve` — по `as_of` запроса (или сегодня).
+
+## Batch evidence / resolve (1.1)
+
+- **`GET /evidence?ids=a,b,c&as_of=YYYY-MM-DD`** — 1..64 id (лимит 64,
+  пустые/невалидные → 400). Ответ: `{contract_version, schema_version,
+  graph_version, count, results[]}` в порядке запроса; элемент — поля
+  provenance + `found`/`status`. Несуществующий id → `{id, found:false,
+  status:"missing"}` (не 500); устаревший → `status:"expired"`; конфликтный →
+  `status:"conflict"`. `as_of` невалидный → 400.
+- **`POST /resolve`** — тело `{ids?:[], claims?:[], as_of?, root?,
+  include_evidence?}`; суммарно `ids+claims` 1..64, иначе 400; `root` ∈
+  `""|facts|info`; `include_evidence` default `true`. Ответ:
+  `{contract_version, schema_version, graph_version, as_of?, root?, status,
+  count, results[], claims?, conflicts[]}`.
+  - `ids` резолвятся как в `/evidence` (порядок сохранён, missing — явный
+    статус);
+  - `claims` — строки, резолвятся через FTS (до 5 хитов, фильтр `root`);
+    каждый claim получает `{claim, found, status, evidence[] (цитаты),
+    conflicts[]}`; несовпадение → `status:"missing"`, не 500;
+  - `include_evidence:false` опускает `evidence[]` (метаданные остаются);
+  - агрегатный `status` (детерминированно): `conflict` > `confirmed` (только
+    если все найденные confirmed) > `expired` (все найденные expired) >
+    `missing` (ничего не найдено) > `unconfirmed`; `conflicts[]` — плоский
+    дедуплицированный список id конфликтов.
+
+Эти endpoint'ы зеркалированы в MCP (`tools/list` names `evidence`/`resolve`,
+`tools/call`), OpenAPI (`GET /openapi.json`) и описаны в
+`skills/brain/references/tools.md` (генерируется `pkg/httpapi.Ops`).
+
 ## Время: `--as-of` (valid_from/valid_to) и observed_at
 
 - **`valid_from` / `valid_to`** — валидность факта **по дням** (D24,
@@ -153,11 +249,11 @@ write-контракту — `bin/brain/audit-contract.go` (своя схема 
   `--as-of YYYY-MM-DD` оставляет hits, чей интервал покрывает день: пустой
   интервал = «всегда» (legacy), пустой `valid_to` = открытый конец, оба конца
   включительно. Это фильтр по смыслу факта, не по дате записи.
-- **`observed_at`** — когда контент **увиден** (RFC3339), часть write-
-  контракта, **не входит в dedup-ключ** (ContentHash): тот же контент,
-  записанный позже, дедуплицируется к той же версии. В read-ответах поле
-  сейчас **не экспонируется** (аддитивное будущее); читается через аудит
-  write-контракта (`bin/brain/audit-contract.go`).
+- **`observed_at`** — когда контент **увиден** (`YYYY-MM-DD` у mail/git
+  корпусов или RFC3339), часть write-контракта, **не входит в dedup-ключ**
+  (ContentHash): тот же контент, записанный позже, дедуплицируется к той же
+  версии; первый ненулевой `observed_at` сохраняется при повторном upsert.
+  В read-ответах 1.1 экспонируется в `/search` и `/get`.
 
 ## Гейт соответствия (read-only)
 
@@ -262,7 +358,7 @@ for _, nf := range facts.NotConfirmed { /* (not confirmed): только с по
 
 ```json
 {
-  "contract_version": "1.0",
+  "contract_version": "1.1",
   "query": "onlyoffice postgres",
   "root_filter": "facts",
   "count": 1,

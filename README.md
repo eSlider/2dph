@@ -197,7 +197,7 @@ Ladybug 0.19 DROP INDEX warning: [docs/runbook.md](docs/runbook.md).
 `bin/{subject}/{method}.go` — self-describing: shebang on line 1, usage comment
 from line 2. Shared code in `internal/`. YAML default output, `--json` for
 machines. Tests gate every commit. HTTP: `bin/brain/serve.go` calls
-`internal/brain` in-process (`/health` `/search` `/get` `/stats` `/audit` `/ingest` `/openapi.json` `/mcp`).
+`internal/brain` in-process (`/health` `/search` `/get` `/stats` `/audit` `/ingest` `/evidence` `/resolve` `/openapi.json` `/mcp`).
 
 ## Development
 

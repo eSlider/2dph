@@ -22,10 +22,23 @@ git, chats, docs, facts). Формализация по образцу gator `co
 | `how` | нет | как получено: `kb/index`, `mail/import`, `git-log`, `facts/extract`, `brain/add` |
 | `loc` | нет | локальный контекст (путь/репо); default = `source` |
 | `valid_from` / `valid_to` | нет | D24-день валидности (YYYY-MM-DD) — **ортогонально версии**: это про факт, а не про запись |
-| `observed_at` | нет | когда контент **увиден** (RFC3339); пусто → штамп `now()` при записи; **не входит в dedup-ключ** |
+| `observed_at` | нет | когда контент **увиден** (`YYYY-MM-DD` или RFC3339); пусто → штамп `now()` при записи; **не входит в dedup-ключ**; первый ненулевой не перезаписывается повторным upsert |
+| `created_at` / `updated_at` | нет (внутренние) | штампы upsert (RFC3339 UTC): `created_at` создаётся один раз и сохраняется, `updated_at` обновляется каждой записью; аддитивные колонки, идемпотентная `ALTER TABLE`-миграция |
 
-Проверка обязательных полей — `Leaf.Validate()`; невалидный leaf режется на
-границе записи (до upsert).
+Проверка обязательных полей и форматов — `Leaf.Validate()` (+
+`Leaf.Normalize()`: `NormalizeText`, дефолты `root=info`,
+`confidence=confirmed`, `source_rev=working-tree`, `how=brain/add`,
+`loc=source`, `kind=reference`, день из ISO-даты); невалидный leaf режется
+на границе записи (до upsert).
+
+`POST /ingest` нормализует leaf и вызывает `Leaf.Validate()`, возвращая
+явную ошибку 400 (JSON `error`, с номером leaf/полем) на невалидный вход:
+пустой/пробельный `text` или `source`, неверные `valid_from`/`valid_to`,
+неподдерживаемый `observed_at`, не-объект/невалидный JSON. Совместимость со
+старыми клиентами: отсутствующие `external_id`/`type` допустимы — `type`
+нормализуется в `reference`/дефолт, **`external_id` не выдумывается** и
+остаётся пустым (чтобы не менять `ContentHash`/id legacy-записей; пустой
+`external_id` у `kind=reference|fact` — документированное legacy-исключение).
 
 ## Dedup (ContentHash) — id в БД
 
@@ -42,7 +55,15 @@ gator (G-8.0 #73): тот же контент, записанный позже, 
 
 Одна версия = один id. Изменение контента (text) или identity (source /
 external_id / kind) → новый `ContentHash` → новый id, старая версия остаётся в
-графе. Повторная запись той же версии — MERGE (upsert), без дубликата.
+графе. Повторная запись той же версии — MERGE (upsert), без дубликата;
+первый ненулевой `observed_at` и `created_at` сохраняются, `updated_at`
+обновляется.
+
+Цепочка версий (`supersedes`/`superseded_by` в read-контракте 1.1)
+выводится **на чтении** без изменения схемы: листья с тем же
+`(source, external_id)`, упорядоченные по `observed_at` (tie-break `id`);
+старые попадают в `supersedes`, новые — в `superseded_by`. Явные конфликты —
+SYNAPTIC-рёбра `conflict`/`conflicts_with` (обе стороны → `conflicts_with[]`).
 
 `valid_from/valid_to` — валидность факта по дням (D24, `facts.NormalizeDay`),
 используется в поиске `--as-of`. Это не версионирование записи: версия

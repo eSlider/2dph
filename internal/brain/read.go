@@ -26,28 +26,32 @@ func MainGet(args []string) int {
 		return 1
 	}
 	defer closeBrain()
-	meta, text, err := lookupLeaf(id)
+	p, gv, err := lookupLeafProvenance(id, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "brain/get: %v\n", err)
 		return 1
 	}
+	rec := p.Rec
 	out := Dict{
-		{"id", meta["id"]},
-		{"root", meta["root"]},
-		{"confidence", meta["confidence"]},
-		{"source", meta["source"]},
-		{"type", meta["type"]},
+		{"id", rec.ID},
+		{"root", rec.Root},
+		{"confidence", rec.Confidence},
+		{"source", rec.Source},
+		{"type", rec.Type},
 	}
-	if meta["valid_from"] != "" {
-		out = append(out, KV{"valid_from", meta["valid_from"]})
+	appendProvenanceDict := func(d Dict) Dict {
+		for _, kv := range provenanceKVs(rec, p, gv) {
+			if kv.V != "" {
+				d = append(d, kv)
+			}
+		}
+		return d
 	}
-	if meta["valid_to"] != "" {
-		out = append(out, KV{"valid_to", meta["valid_to"]})
-	}
+	out = appendProvenanceDict(out)
 	if body {
-		out = append(out, KV{"text", text})
+		out = append(out, KV{"text", rec.Text})
 	} else {
-		out = append(out, KV{"snippet", clip(text, 280)})
+		out = append(out, KV{"snippet", clip(rec.Text, 280)})
 	}
 	if jsonOut {
 		m := map[string]any{}
@@ -55,6 +59,8 @@ func MainGet(args []string) int {
 			m[kv.K] = kv.V
 		}
 		m["contract_version"] = contract.ReadContractVersion
+		m["schema_version"] = contract.ReadSchemaVersion
+		m["graph_version"] = gv
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		enc.SetEscapeHTML(false)
@@ -101,6 +107,8 @@ func MainStats(args []string) int {
 		{"by_root", byRoot},
 		{"db", s["db"]},
 		{"model", s["model"]},
+		{"schema_version", s["schema_version"]},
+		{"graph_version", s["graph_version"]},
 		{"index_at", s["index_at"]},
 		{"import_at", s["import_at"]},
 		{"kb_mtime", s["kb_mtime"]},
@@ -179,45 +187,55 @@ func MainEval(args []string) int {
 	return 0
 }
 
-func lookupLeaf(id string) (map[string]string, string, error) {
-	brainMu.RLock()
-	defer brainMu.RUnlock()
-	if conn == nil {
-		return nil, "", fmt.Errorf("brain not open")
+// provenanceKVs serializes provenance fields for CLI/YAML output (same shape
+// as JSON omitempty: empty slices/strings are skipped by caller). graph_version
+// is added separately to top-level JSON; for hit/detail it is part of the row.
+func provenanceKVs(rec leafRecord, p *leafProvenance, gv string) []KV {
+	out := []KV{
+		{"external_id", rec.ExternalID},
+		{"source_rev", rec.SourceRev},
+		{"loc", rec.Loc},
+		{"how", rec.How},
+		{"observed_at", rec.ObservedAt},
+		{"valid_from", rec.ValidFrom},
+		{"valid_to", rec.ValidTo},
+		{"status", p.Status},
+		{"graph_version", gv},
 	}
-	stmt, err := conn.Prepare(
-		"MATCH (l:Leaf {id:$id}) RETURN l.id, l.text, l.root, l.confidence, l.source, l.type, l.valid_from, l.valid_to",
-	)
-	if err != nil {
-		return nil, "", err
+	if rec.CreatedAt != "" {
+		out = append(out, KV{"created_at", rec.CreatedAt})
 	}
-	defer stmt.Close()
-	res, err := conn.Execute(stmt, map[string]any{"id": id})
-	if err != nil {
-		return nil, "", err
+	if rec.UpdatedAt != "" {
+		out = append(out, KV{"updated_at", rec.UpdatedAt})
 	}
-	defer res.Close()
-	if !res.HasNext() {
-		return nil, "", fmt.Errorf("no leaf %s", id)
+	if len(p.Evidence) > 0 {
+		ev := make([]any, 0, len(p.Evidence))
+		for _, e := range p.Evidence {
+			ev = append(ev, Dict{
+				{"source", e.Source}, {"loc", e.Loc}, {"source_rev", e.SourceRev},
+				{"observed_at", e.ObservedAt}, {"kind", e.Kind},
+			})
+		}
+		out = append(out, KV{"evidence", ev})
 	}
-	row, err := res.Next()
-	if err != nil {
-		return nil, "", err
+	if len(p.ConflictsWith) > 0 {
+		out = append(out, KV{"conflicts_with", stringsToAny(p.ConflictsWith)})
 	}
-	vals, err := row.GetAsSlice()
-	if err != nil || len(vals) < 8 {
-		return nil, "", fmt.Errorf("leaf row")
+	if len(p.Supersedes) > 0 {
+		out = append(out, KV{"supersedes", stringsToAny(p.Supersedes)})
 	}
-	meta := map[string]string{
-		"id":         fmt.Sprint(vals[0]),
-		"root":       fmt.Sprint(vals[2]),
-		"confidence": fmt.Sprint(vals[3]),
-		"source":     fmt.Sprint(vals[4]),
-		"type":       fmt.Sprint(vals[5]),
-		"valid_from": nullStr(vals[6]),
-		"valid_to":   nullStr(vals[7]),
+	if len(p.SupersededBy) > 0 {
+		out = append(out, KV{"superseded_by", stringsToAny(p.SupersededBy)})
 	}
-	return meta, fmt.Sprint(vals[1]), nil
+	return out
+}
+
+func stringsToAny(in []string) []any {
+	out := make([]any, len(in))
+	for i, s := range in {
+		out[i] = s
+	}
+	return out
 }
 
 func leafStats() (map[string]any, error) {
@@ -260,6 +278,8 @@ func leafStats() (map[string]any, error) {
 		"stale_after":      fresh.StaleAfter,
 		"last_error":       fresh.LastError,
 		"contract_version": contract.ReadContractVersion,
+		"schema_version":   contract.ReadSchemaVersion,
+		"graph_version":    ComputeGraphVersion(dbPath()),
 	}, nil
 }
 

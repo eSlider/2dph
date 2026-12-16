@@ -120,6 +120,7 @@ func InitSchema(conn *lbug.Connection) error {
  external_id STRING,
  how STRING, loc STRING, type STRING,
  valid_from STRING, valid_to STRING,
+ created_at STRING, updated_at STRING,
  embedding FLOAT[256],
  PRIMARY KEY(id))`,
 		`CREATE NODE TABLE IF NOT EXISTS File (
@@ -156,7 +157,7 @@ author STRING, email STRING, date STRING, PRIMARY KEY(id))`,
 			qClose(res)
 		}
 	}
-	for _, col := range []string{"valid_from", "valid_to", "external_id"} {
+	for _, col := range []string{"valid_from", "valid_to", "external_id", "created_at", "updated_at"} {
 		res, _ := conn.Query("ALTER TABLE Leaf ADD " + col + " STRING")
 		qClose(res)
 	}
@@ -181,6 +182,43 @@ func execParams(conn *lbug.Connection, query string, args map[string]any) error 
 	}
 	res.Close()
 	return nil
+}
+
+// previousLeafTimes reads persisted observed_at/created_at before MERGE so a
+// repeat upsert keeps the first non-empty values. Missing row/columns → empty.
+func previousLeafTimes(conn *lbug.Connection, id string) (observedAt, createdAt string) {
+	read := func(q string) (string, string, bool) {
+		stmt, err := conn.Prepare(q)
+		if err != nil {
+			return "", "", false
+		}
+		defer stmt.Close()
+		res, err := conn.Execute(stmt, map[string]any{"id": id})
+		if err != nil {
+			qClose(res)
+			return "", "", false
+		}
+		defer res.Close()
+		if !res.HasNext() {
+			return "", "", false
+		}
+		row, err := res.Next()
+		if err != nil {
+			return "", "", false
+		}
+		vals, err := row.GetAsSlice()
+		if err != nil || len(vals) < 2 {
+			return nullStr(vals[0]), "", true
+		}
+		return nullStr(vals[0]), nullStr(vals[1]), true
+	}
+	if o, c, ok := read("MATCH (l:Leaf {id:$id}) RETURN l.observed_at, l.created_at LIMIT 1"); ok {
+		return o, c
+	}
+	if o, _, ok := read("MATCH (l:Leaf {id:$id}) RETURN l.observed_at, '' LIMIT 1"); ok {
+		return o, ""
+	}
+	return "", ""
 }
 
 // UpsertLeaf MERGEs one leaf. Safe while FTS/HNSW exist (no DROP INDEX).
@@ -209,12 +247,24 @@ func UpsertLeaf(conn *lbug.Connection, lf LeafInput) (string, error) {
 		lf.Type = "reference"
 	}
 	lid := lf.ContentHash()
-	// observed_at passthrough (контракт): источник может указать момент записи;
-	// пусто → штампуем now() (обратная совместимость). В хэш id не входит —
-	// та же семантика, что gator ContentHash (G-8.0 #73).
+	now := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	// observed_at passthrough (контракт): источник может указать момент
+	// наблюдения; при повторном upsert первый ненулевой observed_at
+	// сохраняется (пустой/новый вход его не перезаписывает — contract.md).
+	// В хэш id не входит (gator ContentHash, G-8.0 #73).
 	obs := lf.ObservedAt
 	if obs == "" {
-		obs = time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		obs = now
+	}
+	created, updated := now, now
+	// Единая точка чтения текущего состояния до MERGE: сохраняем первый
+	// observed_at и created_at, обновляем updated_at.
+	prevObs, prevCreated := previousLeafTimes(conn, lid)
+	if prevObs != "" {
+		obs = prevObs
+	}
+	if prevCreated != "" {
+		created = prevCreated
 	}
 	vf := facts.NormalizeDay(lf.ValidFrom)
 	vt := facts.NormalizeDay(lf.ValidTo)
@@ -224,12 +274,13 @@ SET l.text=$text, l.root=$root, l.confidence=$confidence,
     l.sha256=$sha, l.source=$source, l.source_rev=$rev, l.observed_at=$obs,
     l.external_id=$eid,
     l.how=$how, l.loc=$location, l.type=$type,
-    l.valid_from=$vf, l.valid_to=$vt`
+    l.valid_from=$vf, l.valid_to=$vt,
+    l.created_at=$created, l.updated_at=$updated`
 	args := map[string]any{
 		"id": lid, "text": lf.Text, "root": lf.Root, "confidence": lf.Confidence,
 		"sha": textSHA(lf.Text), "source": lf.Source, "rev": lf.SourceRev,
 		"obs": obs, "eid": lf.ExternalID, "how": lf.How, "location": lf.Loc, "type": lf.Type,
-		"vf": vf, "vt": vt,
+		"vf": vf, "vt": vt, "created": created, "updated": updated,
 	}
 	if len(lf.Embedding) > 0 {
 		emb := padEmbed(lf.Embedding)
