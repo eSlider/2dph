@@ -3,9 +3,9 @@
 package brain
 
 import (
-	"strings"
-
 	lbug "github.com/LadybugDB/go-ladybug"
+
+	"github.com/eSlider/2dph/internal/contract"
 )
 
 // SourceCount counts independent evidence sources in a leaf's source string.
@@ -15,16 +15,7 @@ import (
 // commit, a chat file — has no separator and counts as 1. Duplicate parts are
 // not independent and collapse to one. An empty source has 0 sources.
 func SourceCount(source string) int {
-	parts := strings.Split(source, " x ")
-	seen := make(map[string]struct{}, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		seen[p] = struct{}{}
-	}
-	return len(seen)
+	return len(contract.IndependentSources(source))
 }
 
 // PromoteEligible returns the subset of confirmed info leafs that carry >=2

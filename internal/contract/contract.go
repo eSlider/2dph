@@ -15,9 +15,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
+
+// ErrInvalid marks caller/input validation errors (HTTP 400), distinct from
+// backend/storage failures (HTTP 502). Writers wrap it via Invalidf.
+var ErrInvalid = errors.New("contract: invalid")
+
+// Invalidf wraps ErrInvalid with a readable, field-oriented message.
+func Invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
+}
+
+// IsInvalid reports whether err is a caller/input validation error.
+func IsInvalid(err error) bool { return errors.Is(err, ErrInvalid) }
 
 // Leaf — одна запись корпуса: контент + identity + темпоральность.
 type Leaf struct {
@@ -49,8 +62,56 @@ func (l Leaf) Validate() error {
 		return errors.New("contract: kind is required")
 	case l.Text == "":
 		return errors.New("contract: text is required")
+	case !ValidDay(l.ValidFrom):
+		return fmt.Errorf("contract: valid_from %q is not YYYY-MM-DD", l.ValidFrom)
+	case !ValidDay(l.ValidTo):
+		return fmt.Errorf("contract: valid_to %q is not YYYY-MM-DD", l.ValidTo)
+	case !ValidTimestamp(l.ObservedAt):
+		return fmt.Errorf("contract: observed_at %q is not YYYY-MM-DD or RFC3339", l.ObservedAt)
 	}
 	return nil
+}
+
+// Normalize returns a copy with the write-contract normalization/defaults:
+// text via NormalizeText, valid days via facts-style day trim, and required
+// defaults (root=info, confidence=confirmed, source_rev=working-tree,
+// how=brain/add, loc=source, kind=reference). It does not invent external_id:
+// legacy /ingest clients may omit it and ContentHash/id compatibility wins.
+func (l Leaf) Normalize() Leaf {
+	l.Text = NormalizeText(l.Text)
+	l.Source = strings.ToValidUTF8(strings.TrimSpace(l.Source), "\uFFFD")
+	if l.Root == "" {
+		l.Root = "info"
+	}
+	if l.Confidence == "" {
+		l.Confidence = "confirmed"
+	}
+	if l.SourceRev == "" {
+		l.SourceRev = "working-tree"
+	}
+	if l.How == "" {
+		l.How = "brain/add"
+	}
+	if l.Loc == "" {
+		l.Loc = l.Source
+	}
+	if l.Kind == "" {
+		l.Kind = "reference"
+	}
+	l.ValidFrom = NormalizeDay(l.ValidFrom)
+	l.ValidTo = NormalizeDay(l.ValidTo)
+	l.ObservedAt = strings.TrimSpace(l.ObservedAt)
+	return l
+}
+
+// NormalizeDay keeps the calendar day from ISO-8601 or bare dates (same
+// contract as facts.NormalizeDay, cgo-free in this package).
+func NormalizeDay(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[:10]
+	}
+	return s
 }
 
 // Source — источник корпуса (P-9.3), по образцу gator contract.Source

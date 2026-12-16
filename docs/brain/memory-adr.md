@@ -190,7 +190,9 @@ if empty.
 
 ### 4.3 Read: the read contract (one format on all surfaces)
 
-Read contract (`internal/contract/read.go`, version **`1.0`**, MAJOR.MINOR):
+Read contract (`internal/contract/read.go`, version **`1.1`**, MAJOR.MINOR;
+1.0 stays compatible — same MAJOR; 1.1 added provenance/status/graph_version
+and batch `/evidence`/`/resolve`, #347):
 every response carries `contract_version`; additive edits — MINOR, breaking —
 MAJOR. Clients must accept any response with the same MAJOR, ignore
 unknown fields, and pass the absence of `contract_version` (a service predating the contract)
@@ -199,8 +201,8 @@ with `--relax-version`.
 | Surface | Command / path | Format |
 |-------------|----------------|--------|
 | CLI | `bin/brain/search.go "q" --json`, `get.go <id> --body --json`, `stats.go --json` | read contract |
-| HTTP (:8630) | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /openapi.json` | read contract (+ raw graph: `/leafs`, `/edges`, `/path`) |
-| MCP | `POST /mcp`: tools `search` / `get` / `audit` (minimal surface, D20; `stats`/`ingest` — HTTP-only) | read contract |
+| HTTP (:8630) | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /evidence?ids=`, `POST /resolve`, `GET /openapi.json` | read contract 1.1 (+ raw graph: `/leafs`, `/edges`, `/path`) |
+| MCP | `POST /mcp`: tools `search` / `get` / `audit` / `evidence` / `resolve` (minimal surface, D20; `stats`/`ingest` — HTTP-only) | read contract 1.1 |
 | gates | `bin/brain/read-contract.go`, `read-contract-db.go` (read-only) | schema validation |
 
 The normative formats (search/get/stats/audit, absence → absence,
@@ -254,7 +256,7 @@ on 2026-09-03 the DB grew by 10 docs sheets; the current numbers above are norma
 | agents (PicoClaw gateway, `cv/ai-bot`) | MCP `search → get → audit` (`POST /mcp`, :8630) | read contract (P-9.4); skills `picoclaw`, `brain` |
 | gator and future service clients | HTTP/CLI `--json` | read contract; P-9.5 (#241) clients on top of it; gator's write — its own contract `contract.Record` (G-8.0, #73) |
 | cv / job pipeline | `search → get → audit`, `/stats` | read contract + audit recipes (#52) |
-| stack scripts | CLI `bin/brain/*.go --json` | read contract (version `1.0`); gates — `read-contract*.go` |
+| stack scripts | CLI `bin/brain/*.go --json` | read contract (version `1.1`, 1.0 compatible); gates — `read-contract*.go` |
 | operator/auditor | `bin/brain/*`, `bin/facts/*`, `audit-card.go` | write contract (writing), read contract, SoT, L-9 |
 
 All clients must: accept MAJOR-compatible responses, ignore
@@ -278,7 +280,8 @@ unknown fields, mark non-facts answers `(not confirmed)` and not parse
 - Write contract: [`docs/brain/contract.md`](contract.md) (P-9.2/#235,
   P-9.3/#13) + `internal/contract` (Leaf, ContentHash, adapters).
 - Read contract: [`docs/brain/read-contract.md`](read-contract.md)
-  (P-9.4/#240) + `internal/contract/read.go` (`contract_version 1.0`).
+  (P-9.4/#240, 1.x provenance/batch #347) + `internal/contract/read.go`
+  (`contract_version 1.1`).
 - Audit: [`docs/facts/audit-recipes.md`](../facts/audit-recipes.md) (#52/#56),
   L-9 (#229–234), SoT `var/audit/source-of-truth.yml` (L-9.1 #230),
   `bin/facts/audit-card.go` (#231), formal checks (#232).

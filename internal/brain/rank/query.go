@@ -4,7 +4,8 @@ package rank
 // distance ranks best-first ascending. Both mirror kblib.py.
 const FTSStmt = "CALL QUERY_FTS_INDEX('Leaf', 'id', $q) " +
 	"RETURN node.id, node.text, node.root, node.source, score, node.confidence, " +
-	"node.valid_from, node.valid_to ORDER BY score DESC LIMIT $n"
+	"node.valid_from, node.valid_to, node.external_id, node.source_rev, node.loc, " +
+	"node.how, node.observed_at ORDER BY score DESC LIMIT $n"
 
 // FTSStmtFiltered is FTSStmt with the --root/--repo pre-filter pushed into the
 // Cypher query (issue #3), so the top-n candidates are already eligible and a
@@ -17,7 +18,8 @@ const FTSStmtFiltered = "CALL QUERY_FTS_INDEX('Leaf', 'id', $q) WITH node, score
 	"WHERE ($root = '' OR node.root = $root) " +
 	"AND ($repo = '' OR contains(node.source, $repo)) " +
 	"RETURN node.id, node.text, node.root, node.source, score, node.confidence, " +
-	"node.valid_from, node.valid_to ORDER BY score DESC LIMIT $n"
+	"node.valid_from, node.valid_to, node.external_id, node.source_rev, node.loc, " +
+	"node.how, node.observed_at ORDER BY score DESC LIMIT $n"
 
 // VecStmt was removed: vector ranking now runs in-process as a brute-force
 // cosine scan over l.embedding (see brain/queryVector), because liblbug's

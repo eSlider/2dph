@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/eSlider/2dph/internal/contract"
 )
 
 type rpcReq struct {
@@ -257,6 +259,36 @@ func (s *Server) mcpCall(r *http.Request, params json.RawMessage) (any, error) {
 		}
 		defer s.release()
 		body, err = s.api.Path(r.Context(), from, to, max)
+	case "evidence":
+		ids, ierr := mcpIDs(p.Arguments["ids"])
+		if ierr != nil || len(ids) == 0 {
+			return mcpText(`{"error":"ids required (comma-separated or array, max 64)"}`, true), nil
+		}
+		if len(ids) > contract.MaxBatchIDs {
+			return mcpText(`{"error":"ids limit 64 exceeded"}`, true), nil
+		}
+		asOf := mcpStr(p.Arguments, "as_of")
+		if !contract.ValidDay(asOf) {
+			return mcpText(`{"error":"as_of must be YYYY-MM-DD"}`, true), nil
+		}
+		if !s.tryAcquire(r) {
+			return nil, fmt.Errorf("cancelled")
+		}
+		defer s.release()
+		body, err = s.api.Evidence(r.Context(), ids, asOf)
+	case "resolve":
+		raw, merr := json.Marshal(p.Arguments)
+		if merr != nil {
+			return nil, merr
+		}
+		if _, verr := contract.ValidateResolveRequest(raw); verr != nil {
+			return mcpText(verr.Error(), true), nil
+		}
+		if !s.tryAcquire(r) {
+			return nil, fmt.Errorf("cancelled")
+		}
+		defer s.release()
+		body, err = s.api.Resolve(r.Context(), raw)
 	default:
 		return nil, fmt.Errorf("unknown tool %s", p.Name)
 	}
@@ -264,6 +296,36 @@ func (s *Server) mcpCall(r *http.Request, params json.RawMessage) (any, error) {
 		return mcpText(err.Error(), true), nil
 	}
 	return mcpText(string(body), false), nil
+}
+
+func mcpIDs(raw any) ([]string, error) {
+	switch v := raw.(type) {
+	case nil:
+		return nil, fmt.Errorf("ids missing")
+	case string:
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			id := strings.TrimSpace(p)
+			if id == "" {
+				continue
+			}
+			out = append(out, id)
+		}
+		return out, nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, x := range v {
+			id := strings.TrimSpace(fmt.Sprint(x))
+			if id == "" || id == "<nil>" {
+				continue
+			}
+			out = append(out, id)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("ids must be string or array")
+	}
 }
 
 // mcpStr reads a string argument, treating the "null"/"<nil>" sentinels the

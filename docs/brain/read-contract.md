@@ -17,8 +17,8 @@ the service client for consumers — `pkg/brainclient` (P-9.5, section
 | Surface | Command / path |
 |-------------|----------------|
 | CLI | `bin/brain/search.go "q" --json`, `bin/brain/get.go <id> --json`, `bin/brain/stats.go --json` |
-| HTTP | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit` (:8630) |
-| MCP | tools `search` / `get` / `audit` (`POST /mcp`; `stats` — HTTP-only, minimal MCP surface D20) |
+| HTTP | `GET /search?q=`, `GET /get?id=`, `GET /stats`, `GET /audit`, `GET /evidence?ids=`, `POST /resolve` (:8630) |
+| MCP | tools `search` / `get` / `audit` / `evidence` / `resolve` (`POST /mcp`; `stats`/`ingest` — HTTP-only, minimal MCP surface D20) |
 | Client | SDK `pkg/brainclient`, CLI `bin/brain/client.go search|get|stats|audit` (P-9.5, section "Client layer") |
 
 All surfaces return the same JSON (schemas below); HTTP/MCP — a thin
@@ -29,7 +29,9 @@ internal, changes without notice).
 ## Contract versioning
 
 Every response carries the field **`contract_version`** (semver `MAJOR.MINOR`,
-currently `1.0`). Contract edits:
+currently `1.1`; `1.0` stays compatible — same MAJOR). The new 1.1 fields are
+additive and optional (`omitempty`): old clients ignore them, old responses
+without them pass the validators. Contract edits:
 
 - **additive** (minor bump): a new optional field, a doc clarification, a new
   value domain. Backward compatible — old clients work unchanged.
@@ -59,6 +61,8 @@ array (may be empty), not `null`.
 | Field | Type | Required | Meaning |
 |------|-----|-------------|-------|
 | `contract_version` | string | yes | contract version, `MAJOR.MINOR` |
+| `schema_version` | string | no | 1.1: response schema version (`1.1`) |
+| `graph_version` | string | no | 1.1: DB state snapshot id (see "Graph versions") |
 | `query` | string | yes | the submitted query |
 | `root_filter` | string | yes | `facts` / `info`; `""` = all roots |
 | `as_of` | string | no | `YYYY-MM-DD` (D24), validity filter |
@@ -78,6 +82,17 @@ Hit (`results[]`):
 | `snippet` | string | no | up to 280 runes of text |
 | `valid_from` / `valid_to` | string | no | `YYYY-MM-DD` (D24) |
 | `hops` | array | no | `--hop N` traversal (`id`/`label`/`name`/`depth`) |
+| `source` | string | no | 1.1: corpus/source (for facts `"S1 x S2"`) |
+| `external_id` | string | no | 1.1: source ref |
+| `source_rev` | string | no | 1.1: source revision |
+| `loc` | string | no | 1.1: evidence pointer (path/repo) |
+| `how` | string | no | 1.1: how it was obtained (`kb/index`, `facts/extract`, …) |
+| `observed_at` | string | no | 1.1: when the content was seen (`YYYY-MM-DD` or RFC3339) |
+| `evidence` | array | no | 1.1: `{source, loc, source_rev, observed_at, kind}` — one entry per independent source (`"S1 x S2"` → 2) |
+| `status` | string | no | 1.1: `confirmed` / `unconfirmed` / `conflict` / `expired` (rule below) |
+| `conflicts_with` | array | no | 1.1: explicit conflict ids (SYNAPTIC `conflict`/`conflicts_with`, both sides) |
+| `supersedes` / `superseded_by` | array | no | 1.1: versions of the same `(source, external_id)` by `observed_at` |
+| `graph_version` | string | no | 1.1: DB state snapshot id (as top-level) |
 
 `web` block: `status` (required: `ok`/`throttled`/`skipped`/`refused`/…),
 `note`, `cached`, `results[]` (`rank`/`title`/`url`/`snippet`/`engine`).
@@ -95,6 +110,12 @@ Hit (`results[]`):
 | `valid_from` / `valid_to` | string | no | `YYYY-MM-DD` (D24) |
 | `snippet` | string | no | without `--body` (up to 280 runes) |
 | `text` | string | no | only with `--body` (full text) |
+| `schema_version` / `graph_version` | string | no | 1.1: response schema version and DB snapshot id |
+| `external_id` / `source_rev` / `loc` / `how` / `observed_at` | string | no | 1.1: provenance (HTTP `/get` returns the same fields as CLI) |
+| `evidence` | array | no | 1.1: as in `search` |
+| `status` | string | no | 1.1: as in `search` |
+| `conflicts_with` / `supersedes` / `superseded_by` | array | no | 1.1: as in `search` |
+| `created_at` / `updated_at` | string | no | 1.1: upsert stamps (RFC3339; `created_at` does not change) |
 
 `text` and `snippet` are mutually exclusive: `--body` → `text`, otherwise `snippet`.
 
@@ -106,11 +127,15 @@ Hit (`results[]`):
 | `total` | int | yes | total leafs (`>= 0`) |
 | `by_root` | object | yes | `{"facts": N, "info": N}` — actual roots |
 | `db` | string | yes | path to kb.lbug |
+| `schema_version` | string | no | 1.1: response schema version |
+| `graph_version` | string | no | 1.1: DB state snapshot id |
+| `index_at` | string | no | last index cycle time (freshness, when present) |
 | `model` | string | no | CLI extension: embedding model id |
 | `ann` | object | no | HTTP extension: ANN index status |
 
-The required core is the same for CLI and HTTP; `model` and `ann` are additive
-surface extensions (a client must not rely on them).
+The required core is the same for CLI and HTTP; `model`, `ann`, `schema_version`,
+`graph_version`, `index_at` are additive surface extensions (a client must not
+rely on them being present).
 
 ### audit — `GET /audit` / MCP `audit`
 
@@ -146,6 +171,77 @@ Terms shared with the write contract (contract.md):
 - The `web` block is kept separate from the graph hits: "ours" vs "not ours".
   `throttled`/`skipped`/`refused` — not proof of absence.
 
+## Provenance 1.1: fields and deterministic `status`
+
+Provenance is built **only from existing DB data**, with no invented fields:
+
+- `source`, `external_id`, `source_rev`, `loc`, `how`, `observed_at`,
+  `valid_from`, `valid_to` — leaf columns (`observed_at` is now exposed in
+  both `/search` and HTTP/CLI `/get`).
+- `evidence[]` — expansion of `source` on the documented facts separator
+  `" x "` (trim, dedup): one `{source, loc, source_rev, observed_at, kind}`
+  entry per independent source; `kind` = the leaf `type`.
+- `conflicts_with[]` — SYNAPTIC edges `conflict`/`conflicts_with` (both
+  directions); empty when there are no explicit conflicts.
+- `supersedes[]` / `superseded_by[]` — version chain **on read**: leafs with
+  the same `(source, external_id)` (non-empty `external_id`), ordered by
+  `observed_at` (empty first), tie-break by `id`. Older ones go to
+  `supersedes[]`, newer ones to `superseded_by[]`. No separate columns or
+  migrations for the chain.
+- `status` — deterministic rule (first match wins):
+  1. `expired` — `as_of` (today UTC if omitted) is outside
+     `[valid_from, valid_to]` (empty bounds are open);
+  2. `conflict` — there is a `conflicts_with[]`, `confidence=conflict`, or
+     `root=facts` with `confidence` ∈ `{hypothesis, partial}` (unresolved
+     D16 2v2);
+  3. `confirmed` — `root=facts`, confidence empty or `confirmed`, and
+     **≥2 independent sources** in `source` (`"S1 x S2"`);
+  4. `unconfirmed` — otherwise (`info`, one source, other confidence).
+  Empty/unknown values are not invented: such a leaf gets `unconfirmed`.
+  A fact with a single source is `unconfirmed` — evidence-first.
+
+## Graph versions: `graph_version`, `schema_version`, `index_at`
+
+- **`graph_version`** — stable snapshot id of the current DB state:
+  `sha256[:16]` over the kb.lbug path, its `size`/`mtime` and `index_at`
+  freshness. Stable while the DB file has not changed; changes after a
+  write/reindex. Cache invalidation compares `graph_version` for **equality**
+  (not order). Present in `/search` (top-level and every hit), `/get`,
+  `/stats`, `/evidence`, `/resolve`.
+- **`schema_version`** — JSON response schema version (additively `1.1` on
+  the 1.x line); **`index_at`** — last index cycle time (freshness, when
+  present; not duplicated in `/stats`).
+- `status` in `/search` is computed for the passed `as_of`; in `/get` for
+  today UTC; in `/evidence`/`/resolve` for the request `as_of` (or today).
+
+## Batch evidence / resolve (1.1)
+
+- **`GET /evidence?ids=a,b,c&as_of=YYYY-MM-DD`** — 1..64 ids (limit 64,
+  empty/invalid → 400). Response: `{contract_version, schema_version,
+  graph_version, count, results[]}` in request order; each item carries the
+  provenance fields + `found`/`status`. Unknown id → `{id, found:false,
+  status:"missing"}` (not 500); expired → `status:"expired"`; conflicting →
+  `status:"conflict"`. Invalid `as_of` → 400.
+- **`POST /resolve`** — body `{ids?:[], claims?:[], as_of?, root?,
+  include_evidence?}`; `ids+claims` total 1..64, else 400; `root` ∈
+  `""|facts|info`; `include_evidence` defaults to `true`. Response:
+  `{contract_version, schema_version, graph_version, as_of?, root?, status,
+  count, results[], claims?, conflicts[]}`.
+  - `ids` resolve as in `/evidence` (order preserved, missing is an explicit
+    status);
+  - `claims` — strings resolved via FTS (up to 5 hits, `root` filter); each
+    claim gets `{claim, found, status, evidence[] (citations), conflicts[]}`;
+    no match → `status:"missing"`, not 500;
+  - `include_evidence:false` omits `evidence[]` (metadata stays);
+  - aggregate `status` (deterministically): `conflict` > `confirmed` (only if
+    every found item is confirmed) > `expired` (every found item expired) >
+    `missing` (nothing found) > `unconfirmed`; `conflicts[]` is a flat
+    deduplicated list of conflict ids.
+
+These endpoints are mirrored in MCP (`tools/list` names `evidence`/`resolve`,
+`tools/call`), OpenAPI (`GET /openapi.json`) and described in
+`skills/brain/references/tools.md` (generated by `pkg/httpapi.Ops`).
+
 ## Time: `--as-of` (valid_from/valid_to) and observed_at
 
 - **`valid_from` / `valid_to`** — validity of the fact **by days** (D24,
@@ -153,11 +249,11 @@ Terms shared with the write contract (contract.md):
   `--as-of YYYY-MM-DD` keeps hits whose interval covers the day: an empty
   interval = "always" (legacy), an empty `valid_to` = an open end, both ends
   inclusive. This is a filter by the meaning of the fact, not by the write date.
-- **`observed_at`** — when the content was **seen** (RFC3339), part of the write
-  contract, **not part of the dedup key** (ContentHash): the same content
-  written later dedups to the same version. In read responses the field is
-  currently **not exposed** (additive future); it is read via the write-contract
-  audit (`bin/brain/audit-contract.go`).
+- **`observed_at`** — when the content was **seen** (`YYYY-MM-DD` for
+  mail/git corpora or RFC3339), part of the write contract, **not part of the
+  dedup key** (ContentHash): the same content written later dedups to the
+  same version; the first non-empty `observed_at` is kept on a repeat upsert.
+  In 1.1 read responses it is exposed in `/search` and `/get`.
 
 ## Conformance gate (read-only)
 
@@ -263,7 +359,7 @@ presented as a fact**:
 
 ```json
 {
-  "contract_version": "1.0",
+  "contract_version": "1.1",
   "query": "onlyoffice postgres",
   "root_filter": "facts",
   "count": 1,

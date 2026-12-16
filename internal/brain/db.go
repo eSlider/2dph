@@ -152,7 +152,7 @@ func qClose(res *lbug.QueryResult) {
 // on existing Leaf tables. Fresh CREATE already has them; ALTER is a no-op
 // when the column exists.
 func migrateIntervalColumns() {
-	for _, col := range []string{"valid_from", "valid_to", "external_id"} {
+	for _, col := range []string{"valid_from", "valid_to", "external_id", "created_at", "updated_at"} {
 		res, err := conn.Query("ALTER TABLE Leaf ADD " + col + " STRING")
 		qClose(res)
 		_ = err

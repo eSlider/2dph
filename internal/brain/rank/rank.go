@@ -4,6 +4,8 @@ package rank
 
 import (
 	"sort"
+
+	"github.com/eSlider/2dph/internal/contract"
 )
 
 type HopNode struct {
@@ -15,16 +17,27 @@ type HopNode struct {
 
 // Hit is one search result, mirroring the python script's dict shape.
 type Hit struct {
-	ID         string    `json:"id"`
-	Text       string    `json:"text"`
-	Root       string    `json:"root"`
-	Confidence string    `json:"confidence,omitempty"`
-	Source     string    `json:"-"`
-	Score      float64   `json:"score"`
-	Snippet    string    `json:"snippet,omitempty"`
-	ValidFrom  string    `json:"valid_from,omitempty"`
-	ValidTo    string    `json:"valid_to,omitempty"`
-	Hops       []HopNode `json:"hops,omitempty"`
+	ID            string              `json:"id"`
+	Text          string              `json:"text"`
+	Root          string              `json:"root"`
+	Confidence    string              `json:"confidence,omitempty"`
+	Source        string              `json:"source,omitempty"`
+	Score         float64             `json:"score"`
+	Snippet       string              `json:"snippet,omitempty"`
+	ValidFrom     string              `json:"valid_from,omitempty"`
+	ValidTo       string              `json:"valid_to,omitempty"`
+	ExternalID    string              `json:"external_id,omitempty"`
+	SourceRev     string              `json:"source_rev,omitempty"`
+	Loc           string              `json:"loc,omitempty"`
+	How           string              `json:"how,omitempty"`
+	ObservedAt    string              `json:"observed_at,omitempty"`
+	Evidence      []contract.Evidence `json:"evidence,omitempty"`
+	Status        string              `json:"status,omitempty"`
+	ConflictsWith []string            `json:"conflicts_with,omitempty"`
+	Supersedes    []string            `json:"supersedes,omitempty"`
+	SupersededBy  []string            `json:"superseded_by,omitempty"`
+	GraphVersion  string              `json:"graph_version,omitempty"`
+	Hops          []HopNode           `json:"hops,omitempty"`
 }
 
 // rrfK dampens the contribution of low ranks; same constant as kblib.py.

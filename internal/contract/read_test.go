@@ -62,8 +62,8 @@ func TestValidateSearchResponseValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid search rejected: %v", err)
 	}
-	if got.ContractVersion != ReadContractVersion {
-		t.Fatalf("version = %q, want %q", got.ContractVersion, ReadContractVersion)
+	if got.ContractVersion != "1.0" || !CompatibleVersion(got.ContractVersion) {
+		t.Fatalf("old fixture version = %q, want compatible 1.0", got.ContractVersion)
 	}
 	if got.Count != 2 || len(got.Results) != 2 {
 		t.Fatalf("count/results mismatch: %d / %d", got.Count, len(got.Results))

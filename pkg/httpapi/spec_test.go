@@ -17,10 +17,22 @@ func TestOpenAPIIncludesCorePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths, _ := doc["paths"].(map[string]any)
-	for _, p := range []string{"/search", "/get", "/stats", "/audit"} {
+	for _, p := range []string{"/search", "/get", "/stats", "/audit", "/evidence", "/resolve"} {
 		if _, ok := paths[p]; !ok {
 			t.Fatalf("openapi missing path %s (%s)", p, raw)
 		}
+	}
+	ev := paths["/evidence"].(map[string]any)["get"].(map[string]any)
+	params := ev["parameters"].([]any)
+	foundIDs := false
+	for _, p := range params {
+		pm := p.(map[string]any)
+		if pm["name"] == "ids" && pm["required"] == true {
+			foundIDs = true
+		}
+	}
+	if !foundIDs {
+		t.Fatalf("openapi /evidence missing required ids param: %v", params)
 	}
 }
 
@@ -38,7 +50,7 @@ func TestMCPToolsMatchOpenAPIPaths(t *testing.T) {
 			t.Fatalf("MCP tool %s has no OpenAPI path %s", tool.Name, path)
 		}
 	}
-	for _, need := range []string{"search", "get", "audit"} {
+	for _, need := range []string{"search", "get", "audit", "evidence", "resolve"} {
 		if !names[need] {
 			t.Fatalf("MCP tools missing %s: %v", need, names)
 		}

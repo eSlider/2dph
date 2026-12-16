@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/eSlider/2dph/internal/config"
+	"github.com/eSlider/2dph/internal/contract"
 )
 
 // API is the in-process brain surface. Production serve.go wires internal/brain.
@@ -37,6 +38,9 @@ type API interface {
 	Edges(ctx context.Context, id string) ([]byte, error)
 	AddEdge(ctx context.Context, body []byte) ([]byte, error)
 	Path(ctx context.Context, from, to string, max int) ([]byte, error)
+	// Evidence/provenance batch (1.1, #347).
+	Evidence(ctx context.Context, ids []string, asOf string) ([]byte, error)
+	Resolve(ctx context.Context, body []byte) ([]byte, error)
 }
 
 type Server struct {
@@ -104,6 +108,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAddEdge(w, r)
 	case PathPath:
 		s.handlePath(w, r)
+	case PathEvidence:
+		s.handleEvidence(w, r)
+	case PathResolve:
+		s.handleResolve(w, r)
 	case PathOpenAPI:
 		s.handleOpenAPI(w, r)
 	case PathMCP:
@@ -256,6 +264,65 @@ func (s *Server) handlePath(w http.ResponseWriter, r *http.Request) {
 	writeAPI(w, body, err)
 }
 
+func (s *Server) handleEvidence(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("ids"))
+	if raw == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ids required"})
+		return
+	}
+	parts := strings.Split(raw, ",")
+	ids := make([]string, 0, len(parts))
+	for _, p := range parts {
+		id := strings.TrimSpace(p)
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ids contains empty item"})
+			return
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) > contract.MaxBatchIDs {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ids limit 64 exceeded"})
+		return
+	}
+	asOf := strings.TrimSpace(r.URL.Query().Get("as_of"))
+	if !contract.ValidDay(asOf) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "as_of must be YYYY-MM-DD"})
+		return
+	}
+	if !s.acquire(w, r) {
+		return
+	}
+	defer s.release()
+	body, err := s.api.Evidence(r.Context(), ids, asOf)
+	writeAPI(w, body, err)
+}
+
+func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body"})
+		return
+	}
+	if _, err := contract.ValidateResolveRequest(raw); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if !s.acquire(w, r) {
+		return
+	}
+	defer s.release()
+	body, err := s.api.Resolve(r.Context(), raw)
+	writeAPI(w, body, err)
+}
+
 func (s *Server) tryAcquire(r *http.Request) bool {
 	return s.acquire(nopWriter{}, r)
 }
@@ -282,6 +349,9 @@ func writeAPI(w http.ResponseWriter, body []byte, err error) {
 		code := http.StatusBadGateway
 		if errors.Is(err, errUnimplemented) {
 			code = http.StatusNotImplemented
+		}
+		if errors.Is(err, contract.ErrInvalid) {
+			code = http.StatusBadRequest
 		}
 		writeJSON(w, code, map[string]any{"error": err.Error()})
 		return
@@ -349,9 +419,15 @@ func (ExecSearcher) Audit(context.Context) ([]byte, error) { return nil, errUnim
 func (ExecSearcher) Leafs(context.Context, string, string, string, string, int) ([]byte, error) {
 	return nil, errUnimplemented
 }
-func (ExecSearcher) Edges(context.Context, string) ([]byte, error) { return nil, errUnimplemented }
+func (ExecSearcher) Edges(context.Context, string) ([]byte, error)   { return nil, errUnimplemented }
 func (ExecSearcher) AddEdge(context.Context, []byte) ([]byte, error) { return nil, errUnimplemented }
 func (ExecSearcher) Path(context.Context, string, string, int) ([]byte, error) {
+	return nil, errUnimplemented
+}
+func (ExecSearcher) Evidence(context.Context, []string, string) ([]byte, error) {
+	return nil, errUnimplemented
+}
+func (ExecSearcher) Resolve(context.Context, []byte) ([]byte, error) {
 	return nil, errUnimplemented
 }
 func (b ExecSearcher) Ingest(ctx context.Context, body []byte) ([]byte, error) {

@@ -22,10 +22,23 @@ Implementation: package `internal/contract` (cgo-free) + corpus adapters
 | `how` | no | how it was obtained: `kb/index`, `mail/import`, `git-log`, `facts/extract`, `brain/add` |
 | `loc` | no | local context (path/repo); default = `source` |
 | `valid_from` / `valid_to` | no | D24 validity day (YYYY-MM-DD) — **orthogonal to the version**: it is about the fact, not about the record |
-| `observed_at` | no | when the content was **seen** (RFC3339); empty → stamped with `now()` on write; **not part of the dedup key** |
+| `observed_at` | no | when the content was **seen** (`YYYY-MM-DD` or RFC3339); empty → stamped with `now()` on write; **not part of the dedup key**; the first non-empty value is kept on a repeat upsert |
+| `created_at` / `updated_at` | no (internal) | upsert stamps (RFC3339 UTC): `created_at` is set once and kept, `updated_at` is updated on every write; additive columns, idempotent `ALTER TABLE` migration |
 
-Required-field validation — `Leaf.Validate()`; an invalid leaf is cut at the
-write boundary (before upsert).
+Required-field and format validation — `Leaf.Validate()` (plus
+`Leaf.Normalize()`: `NormalizeText`, defaults `root=info`,
+`confidence=confirmed`, `source_rev=working-tree`, `how=brain/add`,
+`loc=source`, `kind=reference`, calendar day from an ISO date); an invalid leaf
+is cut at the write boundary (before upsert).
+
+`POST /ingest` normalizes the leaf and calls `Leaf.Validate()`, returning an
+explicit 400 error (JSON `error`, with leaf index/field) on invalid input:
+empty/whitespace `text` or `source`, bad `valid_from`/`valid_to`, unsupported
+`observed_at`, non-object/invalid JSON. Compatibility with old clients: missing
+`external_id`/`type` are allowed — `type` is normalized to `reference`/default,
+**`external_id` is not invented** and stays empty (so the `ContentHash`/id of
+legacy records does not change; an empty `external_id` for
+`kind=reference|fact` is a documented legacy exception).
 
 ## Dedup (ContentHash) — the DB id
 
@@ -43,7 +56,15 @@ the same content written later dedups to the same version (the first
 
 One version = one id. A change of content (text) or identity (source /
 external_id / kind) → new `ContentHash` → new id, the old version stays in the
-graph. Rewriting the same version — MERGE (upsert), without a duplicate.
+graph. Rewriting the same version — MERGE (upsert), without a duplicate; the
+first non-empty `observed_at` and `created_at` are kept, `updated_at` is
+updated.
+
+The version chain (`supersedes`/`superseded_by` in read contract 1.1) is
+derived **on read** without a schema change: leafs with the same
+`(source, external_id)`, ordered by `observed_at` (tie-break `id`); older ones
+go to `supersedes`, newer ones to `superseded_by`. Explicit conflicts are
+SYNAPTIC edges `conflict`/`conflicts_with` (both directions → `conflicts_with[]`).
 
 `valid_from/valid_to` — validity of the fact by days (D24, `facts.NormalizeDay`),
 used in `--as-of` search. This is not record versioning: the version is

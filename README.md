@@ -126,8 +126,13 @@ image version: [docs/runbook.md#docker-images-and-tags](docs/runbook.md#docker-i
 
 ## Docs
 
-[runbook](docs/runbook.md) · [design](docs/design.md) ·
-[docs index](docs/README.md) · [decisions](PLAN.md).
+- [runbook](docs/runbook.md) — setup, operations and Docker image tags
+- [design](docs/design.md) — the deduction model and contracts
+- [docs index](docs/README.md) — all documentation
+- [decisions](PLAN.md) — architecture decisions
+
+HTTP contract `1.1` (additive over `1.0`): `/health`, `/search`, `/get`, `/stats`,
+`/audit`, `/evidence`, `/resolve`, `/ingest`, `/openapi.json`, `/mcp`.
 
 ## Related
 

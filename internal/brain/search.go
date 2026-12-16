@@ -69,6 +69,11 @@ func runSearch(args []string) int {
 		fmt.Fprintf(os.Stderr, "search: %v\n", err)
 		return 1
 	}
+	gv, err := applyProvenanceToHits(hits, opt.AsOf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "search provenance: %v\n", err)
+		return 1
+	}
 	if opt.Hop > 0 {
 		if err := attachHops(hits, opt.Hop); err != nil {
 			fmt.Fprintf(os.Stderr, "hop: %v\n", err)
@@ -106,8 +111,9 @@ func runSearch(args []string) int {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		enc.SetEscapeHTML(false)
-		return b2i(enc.Encode(toJSONOut(results, query, root, opt.AsOf, webOut)))
+		return b2i(enc.Encode(toJSONOut(results, query, root, opt.AsOf, webOut, gv)))
 	}
+	out = append(out, KV{"schema_version", contract.ReadSchemaVersion}, KV{"graph_version", gv})
 	fmt.Print(toYAML(out, 0))
 	return 0
 }
@@ -309,12 +315,20 @@ func scanVector(emb []float64, limit int, f rank.Filter) ([]Hit, error) {
 			continue
 		}
 		sim := cosineToQuery(emb, e)
-		all = append(all, scored{hit: Hit{
+		h := Hit{
 			ID: fmt.Sprint(vals[0]), Text: fmt.Sprint(vals[1]),
 			Root: root, Source: source,
 			Confidence: fmt.Sprint(vals[4]), ValidFrom: vf,
 			ValidTo: vt, Score: sim,
-		}, sim: sim})
+		}
+		if len(vals) >= 13 {
+			h.ExternalID = nullStr(vals[8])
+			h.SourceRev = nullStr(vals[9])
+			h.Loc = nullStr(vals[10])
+			h.How = nullStr(vals[11])
+			h.ObservedAt = nullStr(vals[12])
+		}
+		all = append(all, scored{hit: h, sim: sim})
 	}
 	// Deterministic ranking: descending similarity, ties broken by id so the
 	// RRF merge with FTS is stable across runs and vector backends (#204:
@@ -341,7 +355,8 @@ func scanVector(emb []float64, limit int, f rank.Filter) ([]Hit, error) {
 // (simsimd_cos_f32 NULL deref during HNSW insert). A linear scan is fast at
 // our scale and crash-free.
 const vecScanStmt = "MATCH (l:Leaf) RETURN l.id, l.text, l.root, l.source, " +
-	"l.confidence, l.valid_from, l.valid_to, l.embedding"
+	"l.confidence, l.valid_from, l.valid_to, l.embedding, " +
+	"l.external_id, l.source_rev, l.loc, l.how, l.observed_at"
 
 // cosineToQuery computes cosine similarity between the query embedding
 // ([]float64, from the embedding daemon) and a stored embedding ([]any of
@@ -409,10 +424,18 @@ func rowsToHits(res *lbug.QueryResult) ([]Hit, error) {
 			vf = nullStr(vals[6])
 			vt = nullStr(vals[7])
 		}
-		hits = append(hits, Hit{
+		h := Hit{
 			ID: id, Text: text, Root: root, Source: source, Score: score,
 			Confidence: conf, ValidFrom: vf, ValidTo: vt,
-		})
+		}
+		if len(vals) >= 13 {
+			h.ExternalID = nullStr(vals[8])
+			h.SourceRev = nullStr(vals[9])
+			h.Loc = nullStr(vals[10])
+			h.How = nullStr(vals[11])
+			h.ObservedAt = nullStr(vals[12])
+		}
+		hits = append(hits, h)
 	}
 	return hits, nil
 }
@@ -437,33 +460,62 @@ type jsonOut struct {
 	Results         []jsonHit          `json:"results"`
 	Web             *rank.SecondSource `json:"web,omitempty"`
 	ContractVersion string             `json:"contract_version"`
+	SchemaVersion   string             `json:"schema_version,omitempty"`
+	GraphVersion    string             `json:"graph_version,omitempty"`
 }
 
 type jsonHit struct {
-	ID         string         `json:"id"`
-	Text       string         `json:"text"`
-	Root       string         `json:"root"`
-	Confidence string         `json:"confidence,omitempty"`
-	Score      float64        `json:"score"`
-	Snippet    string         `json:"snippet,omitempty"`
-	ValidFrom  string         `json:"valid_from,omitempty"`
-	ValidTo    string         `json:"valid_to,omitempty"`
-	Hops       []rank.HopNode `json:"hops,omitempty"`
+	ID            string              `json:"id"`
+	Text          string              `json:"text"`
+	Root          string              `json:"root"`
+	Confidence    string              `json:"confidence,omitempty"`
+	Source        string              `json:"source,omitempty"`
+	Score         float64             `json:"score"`
+	Snippet       string              `json:"snippet,omitempty"`
+	ValidFrom     string              `json:"valid_from,omitempty"`
+	ValidTo       string              `json:"valid_to,omitempty"`
+	ExternalID    string              `json:"external_id,omitempty"`
+	SourceRev     string              `json:"source_rev,omitempty"`
+	Loc           string              `json:"loc,omitempty"`
+	How           string              `json:"how,omitempty"`
+	ObservedAt    string              `json:"observed_at,omitempty"`
+	Evidence      []contract.Evidence `json:"evidence,omitempty"`
+	Status        string              `json:"status,omitempty"`
+	ConflictsWith []string            `json:"conflicts_with,omitempty"`
+	Supersedes    []string            `json:"supersedes,omitempty"`
+	SupersededBy  []string            `json:"superseded_by,omitempty"`
+	GraphVersion  string              `json:"graph_version,omitempty"`
+	Hops          []rank.HopNode      `json:"hops,omitempty"`
 }
 
-func toJSONOut(hits []Hit, query, rootFilter, asOf string, web *rank.SecondSource) *jsonOut {
+func toJSONOut(hits []Hit, query, rootFilter, asOf string, web *rank.SecondSource, gv string) *jsonOut {
 	out := make([]jsonHit, len(hits))
 	for i, h := range hits {
+		if h.GraphVersion == "" {
+			h.GraphVersion = gv
+		}
 		out[i] = jsonHit{
-			ID:         h.ID,
-			Text:       h.Text,
-			Root:       h.Root,
-			Confidence: h.Confidence,
-			Score:      h.Score,
-			Snippet:    h.Snippet,
-			ValidFrom:  h.ValidFrom,
-			ValidTo:    h.ValidTo,
-			Hops:       h.Hops,
+			ID:            h.ID,
+			Text:          h.Text,
+			Root:          h.Root,
+			Confidence:    h.Confidence,
+			Source:        h.Source,
+			Score:         h.Score,
+			Snippet:       h.Snippet,
+			ValidFrom:     h.ValidFrom,
+			ValidTo:       h.ValidTo,
+			ExternalID:    h.ExternalID,
+			SourceRev:     h.SourceRev,
+			Loc:           h.Loc,
+			How:           h.How,
+			ObservedAt:    h.ObservedAt,
+			Evidence:      h.Evidence,
+			Status:        h.Status,
+			ConflictsWith: h.ConflictsWith,
+			Supersedes:    h.Supersedes,
+			SupersededBy:  h.SupersededBy,
+			GraphVersion:  h.GraphVersion,
+			Hops:          h.Hops,
 		}
 	}
 	return &jsonOut{
@@ -474,6 +526,8 @@ func toJSONOut(hits []Hit, query, rootFilter, asOf string, web *rank.SecondSourc
 		Results:         out,
 		Web:             web,
 		ContractVersion: contract.ReadContractVersion,
+		SchemaVersion:   contract.ReadSchemaVersion,
+		GraphVersion:    gv,
 	}
 }
 
@@ -497,6 +551,34 @@ func resultsToDicts(hits []Hit) []any {
 		}
 		if h.Snippet != "" {
 			d = append(d, KV{"snippet", h.Snippet})
+		}
+		for _, kv := range []KV{
+			{"source", h.Source}, {"external_id", h.ExternalID}, {"source_rev", h.SourceRev},
+			{"loc", h.Loc}, {"how", h.How}, {"observed_at", h.ObservedAt},
+			{"status", h.Status}, {"graph_version", h.GraphVersion},
+		} {
+			if kv.V != "" {
+				d = append(d, kv)
+			}
+		}
+		if len(h.Evidence) > 0 {
+			ev := make([]any, 0, len(h.Evidence))
+			for _, e := range h.Evidence {
+				ev = append(ev, Dict{
+					{"source", e.Source}, {"loc", e.Loc}, {"source_rev", e.SourceRev},
+					{"observed_at", e.ObservedAt}, {"kind", e.Kind},
+				})
+			}
+			d = append(d, KV{"evidence", ev})
+		}
+		if len(h.ConflictsWith) > 0 {
+			d = append(d, KV{"conflicts_with", stringsToAny(h.ConflictsWith)})
+		}
+		if len(h.Supersedes) > 0 {
+			d = append(d, KV{"supersedes", stringsToAny(h.Supersedes)})
+		}
+		if len(h.SupersededBy) > 0 {
+			d = append(d, KV{"superseded_by", stringsToAny(h.SupersededBy)})
 		}
 		if len(h.Hops) > 0 {
 			nodes := make([]any, len(h.Hops))
