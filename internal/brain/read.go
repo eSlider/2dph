@@ -47,24 +47,46 @@ func MainGet(args []string) int {
 		}
 		return d
 	}
+	if jsonOut {
+		resp := contract.GetResponse{
+			ContractVersion: contract.ReadContractVersion,
+			SchemaVersion:   contract.ReadSchemaVersion,
+			ID:              rec.ID,
+			Root:            rec.Root,
+			Confidence:      rec.Confidence,
+			Source:          rec.Source,
+			Type:            rec.Type,
+			ValidFrom:       rec.ValidFrom,
+			ValidTo:         rec.ValidTo,
+			ExternalID:      rec.ExternalID,
+			SourceRev:       rec.SourceRev,
+			Loc:             rec.Loc,
+			How:             rec.How,
+			ObservedAt:      rec.ObservedAt,
+			Evidence:        p.Evidence,
+			Status:          p.Status,
+			ConflictsWith:   p.ConflictsWith,
+			Supersedes:      p.Supersedes,
+			SupersededBy:    p.SupersededBy,
+			GraphVersion:    gv,
+			CreatedAt:       rec.CreatedAt,
+			UpdatedAt:       rec.UpdatedAt,
+		}
+		if body {
+			resp.Text = rec.Text
+		} else {
+			resp.Snippet = clip(rec.Text, 280)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		enc.SetEscapeHTML(false)
+		return b2i(enc.Encode(resp))
+	}
 	out = appendProvenanceDict(out)
 	if body {
 		out = append(out, KV{"text", rec.Text})
 	} else {
 		out = append(out, KV{"snippet", clip(rec.Text, 280)})
-	}
-	if jsonOut {
-		m := map[string]any{}
-		for _, kv := range out {
-			m[kv.K] = kv.V
-		}
-		m["contract_version"] = contract.ReadContractVersion
-		m["schema_version"] = contract.ReadSchemaVersion
-		m["graph_version"] = gv
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.SetEscapeHTML(false)
-		return b2i(enc.Encode(m))
 	}
 	fmt.Print(toYAML(out, 0))
 	return 0

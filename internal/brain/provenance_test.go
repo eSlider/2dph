@@ -5,6 +5,7 @@ package brain
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -269,5 +270,61 @@ func TestProvenanceSearchGetEvidenceResolve(t *testing.T) {
 	}
 	if !strings.Contains(string(sraw2), "graph_version") {
 		t.Fatalf("stats json missing graph_version")
+	}
+}
+
+func TestMainGetJSONMatchesContract(t *testing.T) {
+	dir := t.TempDir()
+	dbpath := filepath.Join(dir, "kb.lbug")
+	wdb, wconn, err := OpenWritable(dbpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitSchema(wconn); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := AddLeafs(wconn, []LeafInput{{
+		Text: "cli get json fact", Source: "src-a x src-b",
+		ExternalID: "cli-1", Root: "facts", Confidence: "confirmed", Type: "fact",
+		ObservedAt: "2026-08-01T00:00:00Z",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wconn.Close()
+	wdb.Close()
+
+	prev := dbPathFn
+	dbPathFn = func() string { return dbpath }
+	t.Cleanup(func() { dbPathFn = prev })
+
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := MainGet([]string{"--json", "--body", ids[0]})
+	w.Close()
+	os.Stdout = old
+	if code != 0 {
+		t.Fatalf("MainGet code=%d", code)
+	}
+	raw := make([]byte, 0, 1024)
+	buf := make([]byte, 1024)
+	for {
+		n, rerr := r.Read(buf)
+		raw = append(raw, buf[:n]...)
+		if rerr != nil {
+			break
+		}
+	}
+	r.Close()
+	got, err := contract.ValidateGetResponse(raw)
+	if err != nil {
+		t.Fatalf("CLI get --json contract: %v (%s)", err, raw)
+	}
+	if got.Status != contract.StatusConfirmed || len(got.Evidence) != 2 || got.Evidence[0].Source != "src-a" {
+		t.Fatalf("CLI get --json provenance = %+v", got)
 	}
 }
